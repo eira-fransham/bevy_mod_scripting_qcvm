@@ -1,6 +1,6 @@
 [package]
 name = "qcvm-defs-quake1"
-version.workspace = true
+version = "0.4.0"
 edition = "2024"
 description = "Quake 1 global, field and builtin definitions for qcvm"
 readme = "README.md"

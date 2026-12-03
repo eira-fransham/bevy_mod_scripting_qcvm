@@ -48,9 +48,11 @@ use bevy_log::warn;
 use bevy_math::Vec3;
 use bevy_mod_scripting_asset::Language;
 use bevy_mod_scripting_bindings::{
-    CurrentScriptAttachment, DynamicScriptFunction, FunctionCallContext, FunctionInfo,
-    InteropError, ReflectBase, ReflectReference, ScriptValue, ThreadScriptContext,
-    ThreadWorldContainer, V, VariadicTuple, WorldAccessGuard, WorldExtensions, WorldGuard,
+    ArgMeta, CallScope, CurrentScriptAttachment, DynamicScriptFunction, FromScript,
+    FunctionArgInfo, FunctionCallContext, FunctionInfo, GetTypeDependencies, InteropError,
+    ReflectBase, ReflectReference, ScriptValue, ThreadScriptContext, ThreadWorldContainer,
+    ThroughTypeInfo, TypedThrough, V, VariadicTuple, WorldAccessGuard, WorldExtensions,
+    WorldGuard,
 };
 use bevy_mod_scripting_core::{
     IntoScriptPluginParams, ScriptingPlugin,
@@ -142,7 +144,7 @@ pub enum RemovedEntities {
     Error,
     /// Quake's behavior, where removed entities stay valid (their edicts are only freed): their
     /// fields read as zero, writes to them are dropped, and builtins that are passed one warn and
-    /// return zero without running.
+    /// return zero without running (unless they take it as a [`MaybeRemoved`]).
     Zero,
 }
 
@@ -238,6 +240,47 @@ impl From<QcField> for qcvm::FieldRef {
 impl From<qcvm::FieldRef> for QcField {
     fn from(value: qcvm::FieldRef) -> Self {
         Self(value.offset)
+    }
+}
+
+/// An entity argument of a builtin that may have been removed.
+///
+/// Under [`RemovedEntities::Zero`], builtins that are passed a removed entity aren't run and return
+/// zero, as there is usually nothing useful they can do with it. A builtin that takes this type
+/// instead of [`ReflectReference`] opts out of that for this argument, and is passed the removed
+/// entity as-is. This is for e.g. Quake's `find` and `nextent`, which are passed an entity only as
+/// the edict to continue searching from, which QuakeC has often just removed:
+///
+/// ```qc
+/// t = find (t, targetname, self.killtarget);
+/// remove (t);
+/// ```
+///
+/// Other entity arguments of the same builtin are still checked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaybeRemoved(pub ReflectReference);
+
+impl FromScript for MaybeRemoved {
+    type This<'s> = Self;
+
+    fn from_script(value: ScriptValue, scope: &CallScope<'_>) -> Result<Self, InteropError> {
+        ReflectReference::from_script(value, scope).map(Self)
+    }
+}
+
+impl ArgMeta for MaybeRemoved {}
+
+impl GetTypeDependencies for MaybeRemoved {
+    type Underlying = ReflectReference;
+
+    fn register_type_dependencies(registry: &mut bevy_reflect::TypeRegistry) {
+        ReflectReference::register_type_dependencies(registry);
+    }
+}
+
+impl TypedThrough for MaybeRemoved {
+    fn through_type_info() -> ThroughTypeInfo {
+        ReflectReference::through_type_info()
     }
 }
 
@@ -899,7 +942,7 @@ fn param_type(type_id: TypeId) -> qcvm::Type {
         qcvm::Type::Function
     } else if is::<QcField>(type_id) {
         qcvm::Type::Field
-    } else if is::<ReflectReference>(type_id) {
+    } else if is::<ReflectReference>(type_id) || is::<MaybeRemoved>(type_id) {
         qcvm::Type::Entity
     } else {
         qcvm::Type::AnyScalar
@@ -907,15 +950,18 @@ fn param_type(type_id: TypeId) -> qcvm::Type {
 }
 
 impl BevyBuiltin {
-    fn signature(&self) -> ArrayVec<qcvm::Type, { qcvm::MAX_ARGS }> {
+    /// The parameters of the builtin that QuakeC passes arguments for.
+    fn params(&self) -> impl Iterator<Item = &FunctionArgInfo> {
         self.func
             .info
             .arg_info
             .iter()
             .filter(|arg| arg.type_id != TypeId::of::<FunctionCallContext>())
             .take(qcvm::MAX_ARGS)
-            .map(|arg| param_type(arg.type_id))
-            .collect()
+    }
+
+    fn signature(&self) -> ArrayVec<qcvm::Type, { qcvm::MAX_ARGS }> {
+        self.params().map(|arg| param_type(arg.type_id)).collect()
     }
 
     fn call(&self, context: FnCall<'_>) -> Result<qcvm::Value, InteropError> {
@@ -947,10 +993,12 @@ impl BevyBuiltin {
             })
             .collect::<Result<ArrayVec<_, { qcvm::MAX_ARGS }>, _>>()?;
 
-        // A builtin can't do anything useful with a removed entity, so it isn't run. `Void`
-        // returns the zero word in every return slot, which is zero whatever the return type.
-        for arg in &args {
-            if let ScriptValue::Reference(r) = arg
+        // A builtin can't do anything useful with a removed entity, so it isn't run, unless it
+        // takes that argument as a `MaybeRemoved`. `Void` returns the zero word in every return
+        // slot, which is zero whatever the return type.
+        for (arg, param) in args.iter().zip(self.params()) {
+            if param.type_id != TypeId::of::<MaybeRemoved>()
+                && let ScriptValue::Reference(r) = arg
                 && let ReflectBase::Component(entity, _) = *r.base.base_id()
                 && r.base.type_id() == TypeId::of::<QcEntity>()
                 && is_removed(entity, &qc_context)?
@@ -2457,12 +2505,14 @@ mod tests {
         const OP_RETURN: i16 = 43;
         const OP_CALL0: i16 = 51;
         const OP_CALL1: i16 = 52;
+        const OP_CALL2: i16 = 53;
         const TYPE_FLOAT: u16 = 2;
         const TYPE_ENTITY: u16 = 4;
         const TYPE_FIELD: u16 = 5;
         const TYPE_FUNCTION: u16 = 6;
         const OFS_RETURN: i16 = 1;
         const OFS_PARM0: i16 = 4;
+        const OFS_PARM1: i16 = 7;
         // 0..28 are the return value and parameters.
         const HEALTH: i16 = 28;
         const E: i16 = 29;
@@ -2471,9 +2521,10 @@ mod tests {
         const TMP: i16 = 32;
         const FIVE: i16 = 33;
         const PTR: i16 = 34;
+        const TAKES_TWO_PTR: i16 = 35;
         const NUM_GLOBALS: usize = 64;
 
-        let statements: [[i16; 4]; 19] = [
+        let statements: [[i16; 4]; 26] = [
             [OP_DONE, 0, 0, 0],
             // read_field
             [OP_CALL0, GET_REMOVED_PTR, 0, 0],
@@ -2496,6 +2547,14 @@ mod tests {
             [OP_LOAD_F, E, HEALTH, TMP],
             [OP_RETURN, TMP, 0, 0],
             [OP_DONE, 0, 0, 0],
+            // call_builtin2
+            [OP_CALL0, GET_REMOVED_PTR, 0, 0],
+            [OP_STORE_ENT, OFS_RETURN, OFS_PARM0, 0],
+            [OP_STORE_ENT, OFS_RETURN, OFS_PARM1, 0],
+            [OP_CALL2, TAKES_TWO_PTR, 0, 0],
+            [OP_STORE_F, OFS_RETURN, TMP, 0],
+            [OP_RETURN, TMP, 0, 0],
+            [OP_DONE, 0, 0, 0],
         ];
 
         let mut strings = vec![0u8];
@@ -2510,15 +2569,18 @@ mod tests {
             // Builtins which aren't known to `EmptyDefs`, so they're looked up by name.
             (-1, string("get_removed"), 0, [0; 8]),
             (-2, string("takes_entity"), 1, [1, 0, 0, 0, 0, 0, 0, 0]),
+            (-3, string("takes_two"), 2, [1, 1, 0, 0, 0, 0, 0, 0]),
             (1, string("read_field"), 0, [0; 8]),
             (6, string("call_builtin"), 0, [0; 8]),
             (12, string("write_field"), 0, [0; 8]),
+            (19, string("call_builtin2"), 0, [0; 8]),
         ];
         let global_defs = [
             (TYPE_FIELD, HEALTH, string("health")),
             (TYPE_ENTITY, E, string("e")),
             (TYPE_FUNCTION, GET_REMOVED_PTR, string("get_removed_ptr")),
             (TYPE_FUNCTION, TAKES_ENTITY_PTR, string("takes_entity_ptr")),
+            (TYPE_FUNCTION, TAKES_TWO_PTR, string("takes_two_ptr")),
             (TYPE_FLOAT, TMP, string("tmp")),
             (TYPE_FLOAT, FIVE, string("five")),
         ];
@@ -2529,6 +2591,7 @@ mod tests {
         // `health` is the field at offset 0, which is the zero word.
         globals[GET_REMOVED_PTR as usize] = 1i32.to_le_bytes();
         globals[TAKES_ENTITY_PTR as usize] = 2i32.to_le_bytes();
+        globals[TAKES_TWO_PTR as usize] = 3i32.to_le_bytes();
         globals[FIVE as usize] = 5f32.to_le_bytes();
 
         assemble_progs(
@@ -2546,9 +2609,13 @@ mod tests {
     struct RemovedBuiltins;
 
     /// An app with a VM running [`removed_progs`] with `removed_entities`, the attachment it was
-    /// loaded for, and the number of times that `takes_entity` has run.
+    /// loaded for, and the number of times that `takes_entity` or `takes_two` has run.
+    ///
+    /// `takes_entity` takes its argument as a [`MaybeRemoved`] if `maybe_removed` is set.
+    /// `takes_two` always takes a [`MaybeRemoved`] and then a [`ReflectReference`].
     fn removed_app(
         removed_entities: RemovedEntities,
+        maybe_removed: bool,
     ) -> (bevy_app::App, ScriptAttachment, Arc<AtomicUsize>) {
         let mut app = bevy_app::App::new();
         app.add_plugins((
@@ -2565,18 +2632,49 @@ mod tests {
         world.despawn(removed);
 
         let runs = Arc::new(AtomicUsize::new(0));
-        let takes_entity_runs = runs.clone();
-        bevy_mod_scripting_bindings::NamespaceBuilder::<RemovedBuiltins>::new_unregistered(world)
+        let run = |runs: &Arc<AtomicUsize>| {
+            let runs = runs.clone();
+            move || {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
+        let (takes_entity_run, takes_two_run) = (run(&runs), run(&runs));
+        // The entity that a `MaybeRemoved` refers to.
+        let entity_of = |e: &MaybeRemoved| match *e.0.base.base_id() {
+            ReflectBase::Component(entity, _) => entity,
+            ref base => panic!("{base:?} isn't an entity"),
+        };
+        let mut builder =
+            bevy_mod_scripting_bindings::NamespaceBuilder::<RemovedBuiltins>::new_unregistered(
+                world,
+            );
+        builder
             .register(
                 "get_removed",
                 move |ctx: FunctionCallContext| -> Result<ReflectReference, InteropError> {
                     ReflectReference::new_component_ref::<QcEntity>(removed, ctx.world()?)
                 },
             )
-            .register("takes_entity", move |_e: ReflectReference| -> f32 {
-                takes_entity_runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            .register(
+                "takes_two",
+                move |e: MaybeRemoved, _other: ReflectReference| -> f32 {
+                    assert_eq!(entity_of(&e), removed);
+                    takes_two_run();
+                    7.
+                },
+            );
+        if maybe_removed {
+            builder.register("takes_entity", move |e: MaybeRemoved| -> f32 {
+                assert_eq!(entity_of(&e), removed);
+                takes_entity_run();
                 7.
             });
+        } else {
+            builder.register("takes_entity", move |_e: ReflectReference| -> f32 {
+                takes_entity_run();
+                7.
+            });
+        }
 
         let attachment = ScriptAttachment::EntityScript(worldspawn, bevy_asset::Handle::default());
         let config =
@@ -2607,8 +2705,8 @@ mod tests {
 
     #[test]
     fn removed_entities_are_an_error_by_default() {
-        let (mut app, attachment, runs) = removed_app(RemovedEntities::Error);
-        for function in ["read_field", "call_builtin", "write_field"] {
+        let (mut app, attachment, runs) = removed_app(RemovedEntities::Error, false);
+        for function in ["read_field", "call_builtin", "write_field", "call_builtin2"] {
             assert!(
                 run_callback(app.world_mut(), &attachment, function).is_err(),
                 "{function} didn't fail"
@@ -2619,23 +2717,46 @@ mod tests {
 
     #[test]
     fn fields_of_removed_entities_read_as_zero() {
-        let (mut app, attachment, _) = removed_app(RemovedEntities::Zero);
+        let (mut app, attachment, _) = removed_app(RemovedEntities::Zero, false);
         let value = run_callback(app.world_mut(), &attachment, "read_field").unwrap();
         assert!(is_zero(&value), "{value:?}");
     }
 
     #[test]
     fn writes_to_removed_entities_are_dropped() {
-        let (mut app, attachment, _) = removed_app(RemovedEntities::Zero);
+        let (mut app, attachment, _) = removed_app(RemovedEntities::Zero, false);
         let value = run_callback(app.world_mut(), &attachment, "write_field").unwrap();
         assert!(is_zero(&value), "{value:?}");
     }
 
     #[test]
     fn builtins_passed_removed_entities_return_zero_without_running() {
-        let (mut app, attachment, runs) = removed_app(RemovedEntities::Zero);
+        let (mut app, attachment, runs) = removed_app(RemovedEntities::Zero, false);
         let value = run_callback(app.world_mut(), &attachment, "call_builtin").unwrap();
         assert!(is_zero(&value), "{value:?}");
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn builtins_taking_maybe_removed_are_passed_removed_entities() {
+        let (mut app, attachment, runs) = removed_app(RemovedEntities::Zero, true);
+        let value = run_callback(app.world_mut(), &attachment, "call_builtin").unwrap();
+        assert!(matches!(value, ScriptValue::Float(7.)), "{value:?}");
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn builtins_taking_maybe_removed_still_check_their_other_arguments() {
+        let (mut app, attachment, runs) = removed_app(RemovedEntities::Zero, true);
+        let value = run_callback(app.world_mut(), &attachment, "call_builtin2").unwrap();
+        assert!(is_zero(&value), "{value:?}");
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn maybe_removed_is_still_an_error_by_default() {
+        let (mut app, attachment, runs) = removed_app(RemovedEntities::Error, true);
+        assert!(run_callback(app.world_mut(), &attachment, "call_builtin").is_err());
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "qcvm-defs-csqc"
-version.workspace = true
+version = "0.4.0"
 edition = "2024"
 description = "Client-side QuakeC (CSQC) definitions for qcvm"
 readme = "README.md"
