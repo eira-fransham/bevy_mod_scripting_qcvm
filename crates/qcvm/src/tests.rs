@@ -1232,6 +1232,41 @@ fn fteqcc_null_is_null_of_every_type() {
     assert_eq!(read_float(&vm, ent_eq), 0.);
 }
 
+/// Like Quake's `strcmp`-based `EQ_S`/`NE_S`, the null string equals `""`. Arcane Dimensions
+/// checks whether a map set `targetname` with `self.targetname != ""`.
+#[test]
+fn null_string_equals_empty_string() {
+    let mut p = Program::new();
+    let null_s = p.string_with_id("null_s", 0);
+    let empty_s = p.string("empty_s", "");
+    let some_s = p.string("some_s", "hello");
+    let null_eq_empty = p.float("null_eq_empty", -1.);
+    let null_ne_empty = p.float("null_ne_empty", -1.);
+    let empty_eq_null = p.float("empty_eq_null", -1.);
+    let null_ne_some = p.float("null_ne_some", -1.);
+    let empty_eq_some = p.float("empty_eq_some", -1.);
+
+    let (vm, result) = run_main(
+        p,
+        vec![
+            stmt(O::EqS, null_s, empty_s, null_eq_empty),
+            stmt(O::NeS, null_s, empty_s, null_ne_empty),
+            stmt(O::EqS, empty_s, null_s, empty_eq_null),
+            stmt(O::NeS, null_s, some_s, null_ne_some),
+            stmt(O::EqS, empty_s, some_s, empty_eq_some),
+            stmt(O::Done, 0, 0, 0),
+        ],
+        &mut TestContext::default(),
+    );
+    result.unwrap();
+
+    assert_eq!(read_float(&vm, null_eq_empty), 1.);
+    assert_eq!(read_float(&vm, null_ne_empty), 0.);
+    assert_eq!(read_float(&vm, empty_eq_null), 1.);
+    assert_eq!(read_float(&vm, null_ne_some), 1.);
+    assert_eq!(read_float(&vm, empty_eq_some), 0.);
+}
+
 /// Only the zero word is the null of every type: other mismatched values are still errors.
 #[test]
 fn non_null_type_mismatches_still_error() {

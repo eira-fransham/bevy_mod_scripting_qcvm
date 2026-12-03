@@ -25,6 +25,16 @@ fn parameter_slots() -> std::ops::Range<i16> {
     start..end
 }
 
+/// Whether two strings have the same contents, for `EQ_S` and `NE_S`.
+///
+/// Quake compares strings with `strcmp`, and string 0 (the null string) is `""`, so unlike
+/// [`QcString`]'s own equality the null string equals the empty string here. QuakeC relies on
+/// this: e.g. `if (self.targetname != "")` is how Arcane Dimensions checks whether a map set
+/// `targetname`.
+fn string_content_eq(a: &QcString, b: &QcString) -> bool {
+    a.as_bytes().unwrap_or_default() == b.as_bytes().unwrap_or_default()
+}
+
 /// Converts an error accessing an entity field to an error, as there's no fallback for fields.
 fn entity_addr_error(error: AddrError<anyhow::Error>, field: i32) -> anyhow::Error {
     match error {
@@ -629,9 +639,7 @@ where
         let s1 = self.string_table.get(s1)?;
         let s2 = self.string_table.get(s2)?;
 
-        // log_op!(self; ne_ofs = NeS(s1, s2));
-
-        self.set(out_ptr, s1 == s2)?;
+        self.set(out_ptr, string_content_eq(&s1, &s2))?;
 
         Ok(())
     }
@@ -680,7 +688,7 @@ where
         let s1 = self.string_table.get(s1)?;
         let s2 = self.string_table.get(s2)?;
 
-        self.set(out_ptr, s1 != s2)?;
+        self.set(out_ptr, !string_content_eq(&s1, &s2))?;
 
         Ok(())
     }
