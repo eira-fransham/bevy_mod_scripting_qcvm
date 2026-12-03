@@ -44,6 +44,7 @@ use bevy_ecs::{
     component::Component, entity::Entity, storage::SparseSetIndex as _, world::World,
     world::WorldId,
 };
+use bevy_log::warn;
 use bevy_math::Vec3;
 use bevy_mod_scripting_asset::Language;
 use bevy_mod_scripting_bindings::{
@@ -125,6 +126,24 @@ pub struct QcVmConfig {
     /// This is for engine extension globals, e.g. CSQC's `cltime`, which mods compiled against
     /// older defs declare themselves.
     pub host_globals: &'static [&'static str],
+    /// What happens when QuakeC uses an entity that no longer exists. The default is strict; see
+    /// [`RemovedEntities`].
+    pub removed_entities: RemovedEntities,
+}
+
+/// What happens when QuakeC uses an entity that no longer exists (e.g. one that it removed, which
+/// it still has in a field or global). See [`QcVmConfig::removed_entities`].
+///
+/// Entities that belong to another VM are always an error, whatever this is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RemovedEntities {
+    /// Using a removed entity is an error.
+    #[default]
+    Error,
+    /// Quake's behavior, where removed entities stay valid (their edicts are only freed): their
+    /// fields read as zero, writes to them are dropped, and builtins that are passed one warn and
+    /// return zero without running.
+    Zero,
 }
 
 impl fmt::Debug for QcVmConfig {
@@ -134,6 +153,7 @@ impl fmt::Debug for QcVmConfig {
             .field("builtin_namespace", &self.builtin_namespace)
             .field("options", &self.options)
             .field("host_globals", &self.host_globals)
+            .field("removed_entities", &self.removed_entities)
             .finish()
     }
 }
@@ -147,6 +167,7 @@ impl QcVmConfig {
             builtin_namespace: TypeId::of::<N>(),
             options: Default::default(),
             host_globals: &[],
+            removed_entities: Default::default(),
         }
     }
 
@@ -160,6 +181,13 @@ impl QcVmConfig {
     /// [`QcVmConfig::host_globals`]).
     pub fn with_host_globals(mut self, host_globals: &'static [&'static str]) -> Self {
         self.host_globals = host_globals;
+        self
+    }
+
+    /// Sets what happens when QuakeC uses an entity that no longer exists (see
+    /// [`QcVmConfig::removed_entities`]).
+    pub fn with_removed_entities(mut self, removed_entities: RemovedEntities) -> Self {
+        self.removed_entities = removed_entities;
         self
     }
 }
@@ -362,7 +390,19 @@ pub fn builtin_vector_arg(index: usize) -> Option<Vec3> {
     BUILTIN_CALLS.with_borrow(|stack| stack.last()?.vectors.get(index).copied().flatten())
 }
 
-/// Checks that `entity` belongs to the VM of `context`.
+/// Whether `entity` no longer exists, and the VM of `context` treats removed entities as Quake
+/// does (see [`RemovedEntities::Zero`]).
+fn is_removed(entity: Entity, context: &QcVmContext) -> Result<bool, InteropError> {
+    if context.removed_entities != RemovedEntities::Zero || entity == context.worldspawn {
+        return Ok(false);
+    }
+
+    let world = thread_context()?.world;
+    Ok(world.with_world_access(|world| world.get_entity(entity).is_err())?)
+}
+
+/// Checks that `entity` belongs to the VM of `context` (or, if that VM allows it, that it was
+/// removed: see [`RemovedEntities`]).
 fn check_owner(entity: Entity, context: &QcVmContext) -> Result<(), InteropError> {
     if entity == context.worldspawn {
         return Ok(());
@@ -370,7 +410,7 @@ fn check_owner(entity: Entity, context: &QcVmContext) -> Result<(), InteropError
 
     let world = thread_context()?.world;
     let root = world.with_world_access(|world| vm_root(world, entity))?;
-    if root == Some(context.worldspawn) {
+    if root == Some(context.worldspawn) || is_removed(entity, context)? {
         Ok(())
     } else {
         Err(InteropError::external_boxed(
@@ -571,6 +611,11 @@ impl BevyScriptContext {
         name: &str,
         value: qcvm::Value,
     ) -> Result<(), AddrError<InteropError>> {
+        if is_removed(entity, &self.context)? {
+            warn!("Dropped a write to field {name} of removed entity {entity}");
+            return Ok(());
+        }
+
         let value = qcvm_to_bms(&value, &self.context)?;
         interop_error_to_addr_error(magic_set::<QcEntity>(
             entity,
@@ -664,12 +709,18 @@ impl ErasedContext for BevyScriptContext {
         ty: Type,
         entity_def: &EntityTypeDef,
     ) -> Result<qcvm::Value, AddrError<anyhow::Error>> {
+        let entity = self.entity(erased_ent);
+        if is_removed(entity, &self.context).map_err(|e| AddrError::Other {
+            error: anyhow::format_err!("{e}"),
+        })? {
+            return Ok(qcvm::Value::zero(ty));
+        }
+
         let (key, _) = self
             .field_key(field, ty, entity_def)
             .map_err(anyhow_addr_error)?;
-        let value =
-            interop_error_to_addr_error(magic_get::<QcEntity>(self.entity(erased_ent), key))
-                .map_err(anyhow_addr_error)?;
+        let value = interop_error_to_addr_error(magic_get::<QcEntity>(entity, key))
+            .map_err(anyhow_addr_error)?;
 
         bms_to_qcvm(&value, &self.context).map_err(|e| AddrError::Other {
             error: anyhow::format_err!("{e}"),
@@ -686,12 +737,23 @@ impl ErasedContext for BevyScriptContext {
         let (key, ty) = self
             .field_key(field, lookup_type(&value), entity_def)
             .map_err(anyhow_addr_error)?;
+        let entity = self.entity(erased_ent);
+        if is_removed(entity, &self.context).map_err(|e| AddrError::Other {
+            error: anyhow::format_err!("{e}"),
+        })? {
+            let name = match &key {
+                ScriptValue::String(name) => name.to_string(),
+                other => format!("{other:?}"),
+            };
+            warn!("Dropped a write to field {name} of removed entity {entity}");
+            return Ok(());
+        }
         let value =
             qcvm_to_bms(&value.or_zero(ty), &self.context).map_err(|e| AddrError::Other {
                 error: anyhow::format_err!("{e}"),
             })?;
 
-        interop_error_to_addr_error(magic_set::<QcEntity>(self.entity(erased_ent), key, value))
+        interop_error_to_addr_error(magic_set::<QcEntity>(entity, key, value))
             .map_err(anyhow_addr_error)
     }
 
@@ -884,6 +946,22 @@ impl BevyBuiltin {
                 qcvm_to_bms(&val, &qc_context)
             })
             .collect::<Result<ArrayVec<_, { qcvm::MAX_ARGS }>, _>>()?;
+
+        // A builtin can't do anything useful with a removed entity, so it isn't run. `Void`
+        // returns the zero word in every return slot, which is zero whatever the return type.
+        for arg in &args {
+            if let ScriptValue::Reference(r) = arg
+                && let ReflectBase::Component(entity, _) = *r.base.base_id()
+                && r.base.type_id() == TypeId::of::<QcEntity>()
+                && is_removed(entity, &qc_context)?
+            {
+                warn!(
+                    "Builtin {} was passed removed entity {entity}, so it returns zero",
+                    self.func.info.name
+                );
+                return Ok(qcvm::Value::Void);
+            }
+        }
 
         let _call = BuiltinCallGuard::push(BuiltinCall {
             argc,
@@ -1202,6 +1280,9 @@ pub struct QcVmContext {
     pub defs: &'static dyn ErasedDefs,
     /// The namespace that builtins are looked up in (see [`QcVmConfig::builtin_namespace`]).
     pub builtin_namespace: TypeId,
+    /// What happens when QuakeC uses an entity that no longer exists (see
+    /// [`QcVmConfig::removed_entities`]).
+    pub removed_entities: RemovedEntities,
     /// The script attachment that this context was loaded for, if it was loaded by
     /// `bevy_mod_scripting`. Calling a function value of this VM makes this the current
     /// attachment (see [`WorldExtensions::current_attachment`]) while it runs, as
@@ -1222,6 +1303,7 @@ struct WeakQcVmContext {
     special_args_immutable: bool,
     defs: &'static dyn ErasedDefs,
     builtin_namespace: TypeId,
+    removed_entities: RemovedEntities,
     attachment: Option<ScriptAttachment>,
     builtins: BuiltinCache,
     functions: Weak<FunctionCache>,
@@ -1238,6 +1320,7 @@ impl WeakQcVmContext {
             special_args_immutable: self.special_args_immutable,
             defs: self.defs,
             builtin_namespace: self.builtin_namespace,
+            removed_entities: self.removed_entities,
             attachment: self.attachment.clone(),
             builtins: self.builtins.clone(),
             functions: self.functions.upgrade()?,
@@ -1279,6 +1362,7 @@ impl fmt::Debug for QcVmContext {
             .field("worldspawn", &self.worldspawn)
             .field("special_args_immutable", &self.special_args_immutable)
             .field("defs", &self.defs)
+            .field("removed_entities", &self.removed_entities)
             .field("attachment", &self.attachment)
             .finish_non_exhaustive()
     }
@@ -1296,6 +1380,7 @@ impl QcVmContext {
             special_args_immutable: false,
             defs: config.defs,
             builtin_namespace: config.builtin_namespace,
+            removed_entities: config.removed_entities,
             attachment: None,
             builtins: Default::default(),
             functions: Default::default(),
@@ -1337,6 +1422,7 @@ impl QcVmContext {
             special_args_immutable: self.special_args_immutable,
             defs: self.defs,
             builtin_namespace: self.builtin_namespace,
+            removed_entities: self.removed_entities,
             attachment: self.attachment.clone(),
             builtins: self.builtins.clone(),
             functions: Arc::downgrade(&self.functions),
@@ -1811,6 +1897,8 @@ impl AsMut<ScriptingPlugin<Self>> for QcScriptingPlugin {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
     /// Defs with no globals, fields or builtins.
@@ -1903,6 +1991,50 @@ mod tests {
             assert!(bms_to_qcvm(&entity_value(b_ent), &ctx_b).is_ok());
             assert!(bms_to_qcvm(&entity_value(a_ent), &ctx_b).is_err());
         });
+    }
+
+    #[test]
+    fn removed_entities_are_only_accepted_if_the_vm_allows_them() {
+        let mut world = World::new();
+        let a = world.spawn((QcWorldspawn, QcEntity)).id();
+        let b = world.spawn((QcWorldspawn, QcEntity)).id();
+        let b_ent = world.spawn((QcEntity, QcOwnedBy(b))).id();
+        let unowned = world.spawn(QcEntity).id();
+        let removed = world.spawn((QcEntity, QcOwnedBy(a))).id();
+        world.despawn(removed);
+
+        let strict = context(a);
+        let mut quake = context(a);
+        quake.removed_entities = RemovedEntities::Zero;
+
+        with_world(&mut world, || {
+            assert!(bms_to_qcvm(&entity_value(removed), &strict).is_err());
+            assert!(!is_removed(removed, &strict).unwrap());
+
+            assert_eq!(
+                bms_to_qcvm(&entity_value(removed), &quake).unwrap(),
+                qcvm::Value::Entity(Some(entity_to_erased(removed)))
+            );
+            assert!(is_removed(removed, &quake).unwrap());
+
+            // Entities that exist still have to be the VM's own.
+            assert!(bms_to_qcvm(&entity_value(b_ent), &quake).is_err());
+            assert!(bms_to_qcvm(&entity_value(unowned), &quake).is_err());
+            assert!(!is_removed(b_ent, &quake).unwrap());
+            assert!(!is_removed(a, &quake).unwrap());
+        });
+    }
+
+    #[test]
+    fn removed_entities_default_to_an_error() {
+        let config = QcVmConfig::new::<QcWorldspawn>(&EmptyDefs);
+        assert_eq!(config.removed_entities, RemovedEntities::Error);
+        assert_eq!(
+            config
+                .with_removed_entities(RemovedEntities::Zero)
+                .removed_entities,
+            RemovedEntities::Zero
+        );
     }
 
     #[test]
@@ -2080,6 +2212,40 @@ mod tests {
         globals[INNER_PTR as usize] = 2i32.to_le_bytes();
         globals[CALL_BACK_PTR as usize] = 3i32.to_le_bytes();
 
+        assemble_progs(
+            &statements,
+            &global_defs,
+            &[],
+            &functions,
+            file,
+            strings,
+            &globals,
+        )
+    }
+
+    /// Assembles a `progs.dat` for [`EmptyDefs`] from its lumps. Defs are `(type, offset, name)`
+    /// and functions are `(first statement, name, number of parameters, parameter sizes)`, where
+    /// names are offsets into `strings`. Each field def is one entity field.
+    fn assemble_progs(
+        statements: &[[i16; 4]],
+        global_defs: &[(u16, i16, i32)],
+        field_defs: &[(u16, i16, i32)],
+        functions: &[(i32, i32, i32, [u8; 8])],
+        file: i32,
+        strings: Vec<u8>,
+        globals: &[[u8; 4]],
+    ) -> Vec<u8> {
+        let defs = |defs: &[(u16, i16, i32)]| -> Vec<u8> {
+            defs.iter()
+                .flat_map(|(ty, offset, name)| {
+                    [ty.to_le_bytes(), (*offset as u16).to_le_bytes()]
+                        .concat()
+                        .into_iter()
+                        .chain(name.to_le_bytes())
+                })
+                .collect()
+        };
+
         let mut lumps: Vec<(Vec<u8>, usize)> = Vec::new();
         lumps.push((
             statements
@@ -2089,19 +2255,8 @@ mod tests {
                 .collect(),
             statements.len(),
         ));
-        lumps.push((
-            global_defs
-                .iter()
-                .flat_map(|(ty, offset, name)| {
-                    [ty.to_le_bytes(), (*offset as u16).to_le_bytes()]
-                        .concat()
-                        .into_iter()
-                        .chain(name.to_le_bytes())
-                })
-                .collect(),
-            global_defs.len(),
-        ));
-        lumps.push((vec![], 0));
+        lumps.push((defs(global_defs), global_defs.len()));
+        lumps.push((defs(field_defs), field_defs.len()));
         lumps.push((
             functions
                 .iter()
@@ -2130,7 +2285,7 @@ mod tests {
             body.extend_from_slice(bytes);
         }
         // Entity field count.
-        header.extend(0i32.to_le_bytes());
+        header.extend((field_defs.len() as i32).to_le_bytes());
         assert_eq!(header.len(), HEADER_SIZE);
         header.extend(body);
         header
@@ -2275,6 +2430,213 @@ mod tests {
             let value = answer.call([], FUNCTION_CALL_CONTEXT).unwrap();
             assert!(matches!(value, ScriptValue::Float(42.)), "{value:?}");
         });
+    }
+
+    // Removed entities ============================================================================
+
+    /// A hand-assembled `progs.dat` for [`EmptyDefs`] with one entity field, which uses an entity
+    /// that the host has removed:
+    ///
+    /// ```c
+    /// .float health;
+    /// entity e;
+    /// float five = 5;
+    /// entity() get_removed = #0;        // builtins registered by name
+    /// float(entity e) takes_entity = #0;
+    /// float() read_field = { e = get_removed(); return e.health; };
+    /// float() call_builtin = { e = get_removed(); return takes_entity(e); };
+    /// float() write_field = { e = get_removed(); e.health = five; return e.health; };
+    /// ```
+    fn removed_progs() -> Vec<u8> {
+        const OP_DONE: i16 = 0;
+        const OP_LOAD_F: i16 = 24;
+        const OP_ADDRESS: i16 = 30;
+        const OP_STORE_F: i16 = 31;
+        const OP_STORE_ENT: i16 = 34;
+        const OP_STOREP_F: i16 = 37;
+        const OP_RETURN: i16 = 43;
+        const OP_CALL0: i16 = 51;
+        const OP_CALL1: i16 = 52;
+        const TYPE_FLOAT: u16 = 2;
+        const TYPE_ENTITY: u16 = 4;
+        const TYPE_FIELD: u16 = 5;
+        const TYPE_FUNCTION: u16 = 6;
+        const OFS_RETURN: i16 = 1;
+        const OFS_PARM0: i16 = 4;
+        // 0..28 are the return value and parameters.
+        const HEALTH: i16 = 28;
+        const E: i16 = 29;
+        const GET_REMOVED_PTR: i16 = 30;
+        const TAKES_ENTITY_PTR: i16 = 31;
+        const TMP: i16 = 32;
+        const FIVE: i16 = 33;
+        const PTR: i16 = 34;
+        const NUM_GLOBALS: usize = 64;
+
+        let statements: [[i16; 4]; 19] = [
+            [OP_DONE, 0, 0, 0],
+            // read_field
+            [OP_CALL0, GET_REMOVED_PTR, 0, 0],
+            [OP_STORE_ENT, OFS_RETURN, E, 0],
+            [OP_LOAD_F, E, HEALTH, TMP],
+            [OP_RETURN, TMP, 0, 0],
+            [OP_DONE, 0, 0, 0],
+            // call_builtin
+            [OP_CALL0, GET_REMOVED_PTR, 0, 0],
+            [OP_STORE_ENT, OFS_RETURN, OFS_PARM0, 0],
+            [OP_CALL1, TAKES_ENTITY_PTR, 0, 0],
+            [OP_STORE_F, OFS_RETURN, TMP, 0],
+            [OP_RETURN, TMP, 0, 0],
+            [OP_DONE, 0, 0, 0],
+            // write_field
+            [OP_CALL0, GET_REMOVED_PTR, 0, 0],
+            [OP_STORE_ENT, OFS_RETURN, E, 0],
+            [OP_ADDRESS, E, HEALTH, PTR],
+            [OP_STOREP_F, FIVE, PTR, 0],
+            [OP_LOAD_F, E, HEALTH, TMP],
+            [OP_RETURN, TMP, 0, 0],
+            [OP_DONE, 0, 0, 0],
+        ];
+
+        let mut strings = vec![0u8];
+        let mut string = |s: &str| {
+            let id = strings.len() as i32;
+            strings.extend_from_slice(s.as_bytes());
+            strings.push(0);
+            id
+        };
+        let functions = [
+            (0, string(""), 0, [0u8; 8]),
+            // Builtins which aren't known to `EmptyDefs`, so they're looked up by name.
+            (-1, string("get_removed"), 0, [0; 8]),
+            (-2, string("takes_entity"), 1, [1, 0, 0, 0, 0, 0, 0, 0]),
+            (1, string("read_field"), 0, [0; 8]),
+            (6, string("call_builtin"), 0, [0; 8]),
+            (12, string("write_field"), 0, [0; 8]),
+        ];
+        let global_defs = [
+            (TYPE_FIELD, HEALTH, string("health")),
+            (TYPE_ENTITY, E, string("e")),
+            (TYPE_FUNCTION, GET_REMOVED_PTR, string("get_removed_ptr")),
+            (TYPE_FUNCTION, TAKES_ENTITY_PTR, string("takes_entity_ptr")),
+            (TYPE_FLOAT, TMP, string("tmp")),
+            (TYPE_FLOAT, FIVE, string("five")),
+        ];
+        let field_defs = [(TYPE_FLOAT, 0, string("health"))];
+        let file = string("removed.qc");
+
+        let mut globals = vec![[0u8; 4]; NUM_GLOBALS];
+        // `health` is the field at offset 0, which is the zero word.
+        globals[GET_REMOVED_PTR as usize] = 1i32.to_le_bytes();
+        globals[TAKES_ENTITY_PTR as usize] = 2i32.to_le_bytes();
+        globals[FIVE as usize] = 5f32.to_le_bytes();
+
+        assemble_progs(
+            &statements,
+            &global_defs,
+            &field_defs,
+            &functions,
+            file,
+            strings,
+            &globals,
+        )
+    }
+
+    /// The namespace the builtins of [`removed_app`] are registered in.
+    struct RemovedBuiltins;
+
+    /// An app with a VM running [`removed_progs`] with `removed_entities`, the attachment it was
+    /// loaded for, and the number of times that `takes_entity` has run.
+    fn removed_app(
+        removed_entities: RemovedEntities,
+    ) -> (bevy_app::App, ScriptAttachment, Arc<AtomicUsize>) {
+        let mut app = bevy_app::App::new();
+        app.add_plugins((
+            bevy_asset::AssetPlugin::default(),
+            bevy_mod_scripting_core::BMSScriptingInfrastructurePlugin::default(),
+            QcScriptingPlugin::default(),
+        ));
+        app.finish();
+        app.cleanup();
+
+        let world = app.world_mut();
+        let worldspawn = world.spawn((QcWorldspawn, QcEntity)).id();
+        let removed = world.spawn((QcEntity, QcOwnedBy(worldspawn))).id();
+        world.despawn(removed);
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let takes_entity_runs = runs.clone();
+        bevy_mod_scripting_bindings::NamespaceBuilder::<RemovedBuiltins>::new_unregistered(world)
+            .register(
+                "get_removed",
+                move |ctx: FunctionCallContext| -> Result<ReflectReference, InteropError> {
+                    ReflectReference::new_component_ref::<QcEntity>(removed, ctx.world()?)
+                },
+            )
+            .register("takes_entity", move |_e: ReflectReference| -> f32 {
+                takes_entity_runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                7.
+            });
+
+        let attachment = ScriptAttachment::EntityScript(worldspawn, bevy_asset::Handle::default());
+        let config =
+            QcVmConfig::new::<RemovedBuiltins>(&EmptyDefs).with_removed_entities(removed_entities);
+        let vm = qcvm::QcVm::load_with_defs(
+            std::io::Cursor::new(removed_progs()),
+            config.defs,
+            Default::default(),
+        )
+        .unwrap();
+        let mut context = QcVmContext::new(vm, worldspawn, &config);
+        context.attachment = Some(attachment.clone());
+        world
+            .resource::<bevy_mod_scripting_core::script::ScriptContexts<QcScriptingPlugin>>()
+            .write()
+            .insert(
+                attachment.clone(),
+                Arc::new(parking_lot::Mutex::new(context)).into(),
+            )
+            .unwrap();
+        (app, attachment, runs)
+    }
+
+    /// Whether `value` is QuakeC's zero, as a float return value.
+    fn is_zero(value: &ScriptValue) -> bool {
+        matches!(value, ScriptValue::Float(0.) | ScriptValue::Unit)
+    }
+
+    #[test]
+    fn removed_entities_are_an_error_by_default() {
+        let (mut app, attachment, runs) = removed_app(RemovedEntities::Error);
+        for function in ["read_field", "call_builtin", "write_field"] {
+            assert!(
+                run_callback(app.world_mut(), &attachment, function).is_err(),
+                "{function} didn't fail"
+            );
+        }
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn fields_of_removed_entities_read_as_zero() {
+        let (mut app, attachment, _) = removed_app(RemovedEntities::Zero);
+        let value = run_callback(app.world_mut(), &attachment, "read_field").unwrap();
+        assert!(is_zero(&value), "{value:?}");
+    }
+
+    #[test]
+    fn writes_to_removed_entities_are_dropped() {
+        let (mut app, attachment, _) = removed_app(RemovedEntities::Zero);
+        let value = run_callback(app.world_mut(), &attachment, "write_field").unwrap();
+        assert!(is_zero(&value), "{value:?}");
+    }
+
+    #[test]
+    fn builtins_passed_removed_entities_return_zero_without_running() {
+        let (mut app, attachment, runs) = removed_app(RemovedEntities::Zero);
+        let value = run_callback(app.world_mut(), &attachment, "call_builtin").unwrap();
+        assert!(is_zero(&value), "{value:?}");
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

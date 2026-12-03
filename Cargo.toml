@@ -18,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 authors = ["Eira Fransham <eira.fransham@gmail.com>"]
 # Needs to be licensed under GPL to be compatible with Quake 1's license.
 license = "GPL-2.0"
