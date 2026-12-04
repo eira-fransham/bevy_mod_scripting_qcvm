@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "bevy_mod_scripting_qcvm"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "bevy_app",
  "bevy_asset",

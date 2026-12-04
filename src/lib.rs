@@ -44,15 +44,14 @@ use bevy_ecs::{
     component::Component, entity::Entity, storage::SparseSetIndex as _, world::World,
     world::WorldId,
 };
-use bevy_log::warn;
+use bevy_log::{debug, warn};
 use bevy_math::Vec3;
 use bevy_mod_scripting_asset::Language;
 use bevy_mod_scripting_bindings::{
     ArgMeta, CallScope, CurrentScriptAttachment, DynamicScriptFunction, FromScript,
     FunctionArgInfo, FunctionCallContext, FunctionInfo, GetTypeDependencies, InteropError,
     ReflectBase, ReflectReference, ScriptValue, ThreadScriptContext, ThreadWorldContainer,
-    ThroughTypeInfo, TypedThrough, V, VariadicTuple, WorldAccessGuard, WorldExtensions,
-    WorldGuard,
+    ThroughTypeInfo, TypedThrough, V, VariadicTuple, WorldAccessGuard, WorldExtensions, WorldGuard,
 };
 use bevy_mod_scripting_core::{
     IntoScriptPluginParams, ScriptingPlugin,
@@ -655,7 +654,7 @@ impl BevyScriptContext {
         value: qcvm::Value,
     ) -> Result<(), AddrError<InteropError>> {
         if is_removed(entity, &self.context)? {
-            warn!("Dropped a write to field {name} of removed entity {entity}");
+            debug!("Dropped a write to field {name} of removed entity {entity}");
             return Ok(());
         }
 
@@ -788,7 +787,10 @@ impl ErasedContext for BevyScriptContext {
                 ScriptValue::String(name) => name.to_string(),
                 other => format!("{other:?}"),
             };
-            warn!("Dropped a write to field {name} of removed entity {entity}");
+            // This used to be a warning, but vanilla Quake's `bubble_bob` writes to an
+            // entity after freeing it. Probably other functions in vanilla or other progs
+            // do it too, other engines ignore it.
+            debug!("Dropped a write to field {name} of removed entity {entity}");
             return Ok(());
         }
         let value =
