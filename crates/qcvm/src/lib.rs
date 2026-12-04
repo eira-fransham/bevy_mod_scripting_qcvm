@@ -16,7 +16,6 @@ use anyhow::Context as _;
 use arrayvec::ArrayVec;
 use bump_scope::{Bump, BumpScope};
 use glam::Vec3;
-use num::FromPrimitive as _;
 use snafu::Snafu;
 use strum::VariantArray;
 
@@ -24,8 +23,8 @@ use crate::{
     load::Progs,
     progs::{
         StringRef, StringTable, VmFunctionRef, VmScalar, VmValue,
-        functions::{ArgSize, FunctionExecutionCtx, QcFunctionDef, Statement},
-        globals::GlobalRegistry,
+        functions::{ArgSize, FunctionExecutionCtx, QcFunctionDef, QcFunctionRef, Statement},
+        globals::{GlobalRegistry, GlobalValues},
     },
     userdata::{AddrError, ErasedContext, ErasedFunction, QcType},
 };
@@ -1180,11 +1179,7 @@ where
     }
 
     fn get(&self, index: usize) -> anyhow::Result<Self::Scalar> {
-        let Ok(index) = u16::try_from(index) else {
-            return Ok(None);
-        };
-
-        match function_args().find_map(|arg| arg.try_match_scalar(index)) {
+        match arg_slot(index) {
             Some((arg_index, ofs)) => match self.params.nth(arg_index) {
                 Ok(val) => Ok(Some(val.try_scalar(ofs).unwrap_or(VmScalar::Void))),
                 Err(ArgError::ArgOutOfRange { .. }) => Ok(None),
@@ -1207,21 +1202,15 @@ impl QcMemory for RawArgs {
     }
 
     fn get(&self, index: usize) -> anyhow::Result<Self::Scalar> {
-        let Ok(index) = u16::try_from(index) else {
-            return Ok(None);
-        };
-
         // We are stricter than vanilla Quake here and try not to leave parameters
         // lying around, but because of a bug in the vanilla `progs.dat` we need
         // to optionally support the non-strict behaviour.
-        Ok(function_args()
-            .find_map(|arg| arg.try_match_scalar(index))
-            .map(|(arg_index, ofs)| {
-                self.0
-                    .get(arg_index)
-                    .map(|arg| arg[ofs as usize].clone())
-                    .unwrap_or_default()
-            }))
+        Ok(arg_slot(index).map(|(arg_index, ofs)| {
+            self.0
+                .get(arg_index)
+                .map(|arg| arg[ofs as usize].clone())
+                .unwrap_or_default()
+        }))
     }
 }
 
@@ -1530,6 +1519,18 @@ impl QcVm {
         Self::load_with_options::<D, R>(bytes, VmOptions::default())
     }
 
+    /// Marks addresses that the host may provide globals at, in addition to the globals of the
+    /// defs the VM was loaded with.
+    ///
+    /// Only these addresses are passed to [`ErasedContext::dyn_global`] and
+    /// [`ErasedContext::dyn_set_global`]: every other global (and every local) is stored in the VM
+    /// without asking the host. For a vector global, mark all three of its components.
+    pub fn add_host_globals(&mut self, offsets: impl IntoIterator<Item = u16>) {
+        self.progs
+            .globals
+            .add_host(offsets.into_iter().map(usize::from));
+    }
+
     /// Load the runtime from a `progs.dat` file compiled against the defs `D`, with the given
     /// options.
     ///
@@ -1539,7 +1540,13 @@ impl QcVm {
         D: QcDefs,
         R: std::io::Read + std::io::Seek,
     {
-        Ok(Self::from_progs(Progs::load(bytes, D::CRC)?, options))
+        let mut vm = Self::from_progs(Progs::load(bytes, D::CRC)?, options);
+        vm.add_host_globals(
+            <D::GlobalAddr as VariantArray>::VARIANTS
+                .iter()
+                .map(Address::to_u16),
+        );
+        Ok(vm)
     }
 
     /// Load the runtime from a `progs.dat` file compiled against the type-erased defs `defs`,
@@ -1554,7 +1561,9 @@ impl QcVm {
     where
         R: std::io::Read + std::io::Seek,
     {
-        Ok(Self::from_progs(Progs::load(bytes, defs.crc())?, options))
+        let mut vm = Self::from_progs(Progs::load(bytes, defs.crc())?, options);
+        vm.add_host_globals(defs.globals().iter().map(|info| info.offset));
+        Ok(vm)
     }
 
     fn from_progs(progs: Progs, options: VmOptions) -> Self {
@@ -1663,15 +1672,18 @@ impl QcVm {
         &'a self,
         context: &'a mut dyn ErasedContext,
         limits: &'a Limits,
+        global_values: &'a GlobalValues,
+        alloc: &'a mut Bump,
         params: T,
-    ) -> ExecutionCtx<'a, dyn ErasedContext, Bump, CallArgs<T>> {
+    ) -> ExecutionCtx<'a, dyn ErasedContext, &'a mut Bump, CallArgs<T>> {
         ExecutionCtx {
-            alloc: Bump::new(),
+            alloc,
             memory: ExecutionMemory {
                 local: CallArgs { params },
-                global: &self.progs.globals,
+                global: global_values,
                 last_ret: None,
             },
+            globals: &self.progs.globals,
             backtrace: Default::default(),
             context,
             limits,
@@ -1699,9 +1711,12 @@ impl QcVm {
         C: ErasedContext,
     {
         let limits = Limits::default();
-        let mut ctx = self.execution_ctx(context, &limits, params);
+        let global_values = self.progs.globals.lock();
+        let scalars = with_pooled_bump(|bump| {
+            self.execution_ctx(context, &limits, &global_values, bump, params)
+                .execute(function)
+        })?;
 
-        let scalars = ctx.execute(function)?;
         Ok(ReturnValue::new(scalars, &self.progs.string_table))
     }
 
@@ -1718,15 +1733,17 @@ impl QcVm {
     {
         let num_params = params.count();
         let limits = Limits::default();
-        let mut ctx = self.execution_ctx(context, &limits, params);
-
-        let scalars = ctx.enter_builtin(ANONYMOUS_FUNCTION_NAME.clone(), function, num_params)?;
+        let global_values = self.progs.globals.lock();
+        let scalars = with_pooled_bump(|bump| {
+            self.execution_ctx(context, &limits, &global_values, bump, params)
+                .enter_builtin(&ANONYMOUS_FUNCTION_NAME, function, num_params)
+        })?;
         Ok(ReturnValue::new(scalars, &self.progs.string_table))
     }
 }
 
 #[derive(Default, Debug)]
-struct BacktraceFrame<'a>(Option<(QcString, &'a BacktraceFrame<'a>)>);
+struct BacktraceFrame<'a>(Option<(&'a QcString, &'a BacktraceFrame<'a>)>);
 
 impl fmt::Display for BacktraceFrame<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1743,7 +1760,7 @@ impl fmt::Display for BacktraceFrame<'_> {
 #[derive(Debug)]
 struct ExecutionMemory<'a, Caller = FunctionExecutionCtx<'a>> {
     local: Caller,
-    global: &'a GlobalRegistry,
+    global: &'a GlobalValues,
     /// Technically, every QuakeC function returns 3 scalars of arbitrary types.
     /// Only one return value is available at once, if another function is called then the previous return
     /// value is lost unless it was saved to a local. We store it here in order to allow us to access it in `get` etc.
@@ -1819,6 +1836,8 @@ struct ExecutionCtx<
 {
     alloc: Alloc,
     memory: ExecutionMemory<'a, Caller>,
+    /// The VM's globals, for their initial values and which ones the host provides.
+    globals: &'a GlobalRegistry,
     backtrace: BacktraceFrame<'a>,
     context: &'a mut Ctx,
     limits: &'a Limits,
@@ -1859,10 +1878,10 @@ impl From<[VmScalar; 3]> for OpResult {
     }
 }
 
+/// The address of an argument's parameter slots, see [`function_args`].
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ArgAddr {
     pub addr: u16,
-    pub index: usize,
 }
 
 impl ArgAddr {
@@ -1873,33 +1892,50 @@ impl ArgAddr {
     }
 }
 
-impl ArgAddr {
-    pub(crate) fn try_match_scalar(&self, idx: u16) -> Option<(usize, VectorField)> {
-        if (self.addr..self.addr + VectorField::FIELDS.len() as u16).contains(&idx) {
-            Some((self.index, VectorField::from_u16(idx - self.addr)?))
-        } else {
-            None
-        }
+/// The address of the first parameter slot. Each argument takes 3 slots (see [`function_args`]).
+pub(crate) const FIRST_ARG_ADDR: u16 = 4;
+
+/// The argument and component that the parameter slot at `index` holds, if it is one.
+#[inline]
+fn arg_slot(index: usize) -> Option<(usize, VectorField)> {
+    let rel = index.checked_sub(FIRST_ARG_ADDR as usize)?;
+    let arg = rel / 3;
+    if arg >= MAX_ARGS {
+        return None;
     }
+    let field = match rel % 3 {
+        0 => VectorField::XOrScalar,
+        1 => VectorField::Y,
+        _ => VectorField::Z,
+    };
+    Some((arg, field))
 }
 
+/// The parameter slots of each argument, in order.
 pub(crate) fn function_args() -> impl ExactSizeIterator<Item = ArgAddr> {
     // TODO: Make this generic so contexts can use different arg addrs
-
-    [
-        ArgAddr { addr: 4, index: 0 },
-        ArgAddr { addr: 7, index: 1 },
-        ArgAddr { addr: 10, index: 2 },
-        ArgAddr { addr: 13, index: 3 },
-        ArgAddr { addr: 16, index: 4 },
-        ArgAddr { addr: 19, index: 5 },
-        ArgAddr { addr: 22, index: 6 },
-        ArgAddr { addr: 25, index: 7 },
-    ]
-    .into_iter()
+    (0..MAX_ARGS as u16).map(|i| ArgAddr {
+        addr: FIRST_ARG_ADDR + i * 3,
+    })
 }
 
 const RETURN_ADDRS: Range<usize> = 1..4;
+
+/// Runs `func` with a bump allocator for call frames, reusing allocators (and their memory) between
+/// calls on the same thread rather than allocating a new one for every call into QuakeC. There's a
+/// pool rather than a single allocator as calls can be nested (e.g. a builtin calling
+/// [`QcVm::run`]).
+fn with_pooled_bump<O>(func: impl FnOnce(&mut Bump) -> O) -> O {
+    thread_local! {
+        static BUMPS: std::cell::RefCell<Vec<Bump>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    let mut bump = BUMPS.with_borrow_mut(Vec::pop).unwrap_or_default();
+    let out = func(&mut bump);
+    bump.reset();
+    BUMPS.with_borrow_mut(|bumps| bumps.push(bump));
+    out
+}
 
 /// Frustratingly, the `bump-scope` crate doesn't have a way to be generic over `Bump` or `BumpScope`.
 trait ScopedAlloc {
@@ -1914,6 +1950,15 @@ impl ScopedAlloc for Bump {
         F: FnOnce(BumpScope<'_>) -> O,
     {
         self.scoped(func)
+    }
+}
+
+impl ScopedAlloc for &'_ mut Bump {
+    fn scoped<F, O>(&mut self, func: F) -> O
+    where
+        F: FnOnce(BumpScope<'_>) -> O,
+    {
+        (**self).scoped(func)
     }
 }
 
@@ -1950,7 +1995,7 @@ where
     Ctx: ?Sized + AsErasedContext,
     Alloc: ScopedAlloc,
 {
-    fn with_args<F, A, O>(&mut self, name: QcString, params: A, func: F) -> O
+    fn with_args<F, A, O>(&mut self, name: &QcString, params: A, func: F) -> O
     where
         F: FnOnce(ExecutionCtx<'_, dyn ErasedContext, BumpScope<'_>, CallArgs<A>>) -> O,
         A: QcParams,
@@ -1959,13 +2004,14 @@ where
     }
 
     /// Runs `func` in a new frame (named `name`) whose memory is `local`.
-    fn with_memory<F, M, O>(&mut self, name: QcString, local: M, func: F) -> O
+    fn with_memory<F, M, O>(&mut self, name: &QcString, local: M, func: F) -> O
     where
         F: FnOnce(ExecutionCtx<'_, dyn ErasedContext, BumpScope<'_>, M>) -> O,
     {
         let ExecutionCtx {
             alloc,
             memory: ExecutionMemory { global, .. },
+            globals,
             backtrace,
             context,
             limits,
@@ -1983,7 +2029,8 @@ where
                     global,
                     last_ret: None,
                 },
-                backtrace: BacktraceFrame(Some((name.clone(), backtrace))),
+                globals,
+                backtrace: BacktraceFrame(Some((name, backtrace))),
                 context: context.as_erased_mut(),
                 limits,
                 compat,
@@ -2003,6 +2050,7 @@ impl<'a, Alloc, Caller> ExecutionCtx<'a, dyn ErasedContext, Alloc, Caller> {
         let ExecutionCtx {
             alloc,
             memory,
+            globals,
             backtrace,
             context,
             limits,
@@ -2015,6 +2063,7 @@ impl<'a, Alloc, Caller> ExecutionCtx<'a, dyn ErasedContext, Alloc, Caller> {
         Some(ExecutionCtx {
             alloc,
             memory,
+            globals,
             backtrace,
             context: (context as &mut dyn Any).downcast_mut()?,
             limits,
@@ -2069,10 +2118,11 @@ where
     /// [`VmOptions::missing_arguments`].
     fn check_num_args(
         &self,
-        function: &QcFunctionDef,
+        function: QcFunctionRef<'_>,
         num_args: usize,
         site: CallSite,
     ) -> anyhow::Result<()> {
+        let function = function.def;
         let takes = function.args.len();
 
         match num_args.cmp(&takes) {
@@ -2125,20 +2175,24 @@ where
     where
         F: Into<FunctionRef>,
     {
-        let def = self.functions.get(function)?.clone();
+        let functions = self.functions;
+        let def = functions.get(function)?;
         let num_args = def.args.len();
 
-        let out = match def.try_into_qc() {
-            Ok(quakec) => {
+        let out = match def.as_qc() {
+            Some(quakec) => {
                 if let Some(passed) = self.memory.local.num_args() {
-                    self.check_num_args(&quakec, passed, CallSite::Host(quakec.index))?;
+                    self.check_num_args(quakec, passed, CallSite::Host(def.index))?;
                 }
-                self.execute_def(&quakec)?
+                self.execute_def(quakec)?
             }
             // Running a builtin directly is allowed, it just runs the host's function.
-            Err(builtin) => {
-                let func = self.context.dyn_builtin(&builtin)?;
-                self.enter_builtin(builtin.name, &*func, num_args)?
+            None => {
+                let builtin = functions
+                    .builtin_def(def.index)
+                    .expect("Programmer error: function is neither QuakeC nor a builtin");
+                let func = self.context.dyn_builtin(builtin)?;
+                self.enter_builtin(&builtin.name, &*func, num_args)?
             }
         };
 
@@ -2147,10 +2201,11 @@ where
 
     /// Run a QuakeC function.
     // TODO: We can use the unsafe checkpoint API if just recursing becomes too slow.
-    pub fn execute_def(&mut self, function: &QcFunctionDef) -> anyhow::Result<[VmScalar; 3]> {
+    pub fn execute_def(&mut self, function: QcFunctionRef<'_>) -> anyhow::Result<[VmScalar; 3]> {
         let Self {
             alloc,
             memory,
+            globals,
             backtrace,
             context,
             limits,
@@ -2165,13 +2220,14 @@ where
         if depth + 1 >= MAX_CALL_DEPTH {
             anyhow::bail!(
                 "Call stack overflow calling {}: more than {MAX_CALL_DEPTH} nested calls",
-                function.name,
+                function.def.name,
             );
         }
 
-        let initial_locals = memory.global.maximal_initial_range(function.frame_range());
+        let initial_locals = globals.maximal_initial_range(function.frame_range());
 
-        tracing::debug!(target: "qcvm::calls", "Calling QuakeC function {}", function.name);
+        #[cfg(feature = "trace-ops")]
+        tracing::debug!(target: "qcvm::calls", "Calling QuakeC function {}", function.def.name);
 
         limits.depth.set(depth + 1);
 
@@ -2186,7 +2242,7 @@ where
             // are always in the frame (see `QcFunctionDef::frame_range`).
             let mut dst = function.body.locals.start;
 
-            for (src, dst_size) in function_args().zip(&function.args) {
+            for (src, dst_size) in function_args().zip(&function.def.args) {
                 match dst_size.arg_size() {
                     ArgSize::Scalar => {
                         new_memory.set(dst, memory.get(src.addr as usize)?)?;
@@ -2204,8 +2260,9 @@ where
 
             let mut out = ExecutionCtx {
                 memory: new_memory,
+                globals,
                 alloc,
-                backtrace: BacktraceFrame(Some((function.name.clone(), &*backtrace))),
+                backtrace: BacktraceFrame(Some((&function.def.name, &*backtrace))),
                 context: &mut **context,
                 limits,
                 compat,
@@ -2219,13 +2276,13 @@ where
 
         limits.depth.set(depth);
 
-        result.with_context(|| format!("in {}", function.name))
+        result.with_context(|| format!("in {}", function.def.name))
     }
 
     /// The names of the functions currently being executed, innermost first.
     pub fn backtrace(&self) -> impl Iterator<Item = QcString> + '_ {
         std::iter::successors(self.backtrace.0.as_ref(), |(_, prev)| prev.0.as_ref())
-            .map(|(name, _)| name.clone())
+            .map(|(name, _)| (*name).clone())
     }
 
     /// Logs the QuakeC call stack, if `force` is set or backtraces are enabled with
@@ -2260,6 +2317,10 @@ where
         <VmScalar as TryInto<O>>::Error: std::error::Error + Send + Sync + 'static,
     {
         let index = index.try_into()?;
+        if !self.globals.is_host(index) {
+            return Ok(self.memory.get(index)?.try_into()?);
+        }
+
         match self.context.dyn_global(index.try_into()?, Type::AnyScalar) {
             Ok(val) => Ok(val.try_scalar(VectorField::XOrScalar)?.try_into()?),
             Err(AddrError::Other { error: other }) => Err(other),
@@ -2273,14 +2334,17 @@ where
         I::Error: std::error::Error + Send + Sync + 'static,
     {
         let index = index.try_into()?;
-        match self.context.dyn_global(index.try_into()?, Type::Vector) {
-            Ok(val) => Ok(val.try_into()?),
-            Err(AddrError::Other { error: other }) => Err(other),
-            Err(AddrError::OutOfRange) => {
-                let [x, y, z] = self.memory.get_vector(index)?.map(f32::try_from);
-                Ok(Vec3::new(x?, y?, z?))
+        // A vector is only provided by the host as a whole if it starts at a host address.
+        if self.globals.is_host(index) {
+            match self.context.dyn_global(index.try_into()?, Type::Vector) {
+                Ok(val) => return val.try_into(),
+                Err(AddrError::Other { error: other }) => return Err(other),
+                Err(AddrError::OutOfRange) => {}
             }
         }
+
+        let [x, y, z] = [index, index + 1, index + 2].map(|i| self.get_scalar::<_, f32>(i));
+        Ok(Vec3::new(x?, y?, z?))
     }
 }
 
@@ -2297,6 +2361,10 @@ where
     {
         let index = index.try_into()?;
         let mut value = value.into();
+
+        if !self.globals.is_host(index) {
+            return self.memory.set(index, value);
+        }
 
         // An untyped word stored into a host global takes the type of that global.
         if let VmScalar::Bits(bits) = value
@@ -2348,20 +2416,22 @@ where
         let index = index.try_into()?;
         let values = values.into();
 
-        match self
-            .context
-            .dyn_set_global(index.try_into()?, Value::Vector(values))
-        {
-            Ok(()) => Ok(()),
-            Err(AddrError::Other { error: other }) => Err(other),
-            Err(AddrError::OutOfRange) => {
-                for (i, value) in values.to_array().into_iter().enumerate() {
-                    self.set(index + i, value)?;
-                }
-
-                Ok(())
+        if self.globals.is_host(index) {
+            match self
+                .context
+                .dyn_set_global(index.try_into()?, Value::Vector(values))
+            {
+                Ok(()) => return Ok(()),
+                Err(AddrError::Other { error: other }) => return Err(other),
+                Err(AddrError::OutOfRange) => {}
             }
         }
+
+        for (i, value) in values.to_array().into_iter().enumerate() {
+            self.set(index + i, value)?;
+        }
+
+        Ok(())
     }
 
     fn execute_internal(&mut self) -> anyhow::Result<[VmScalar; 3]> {

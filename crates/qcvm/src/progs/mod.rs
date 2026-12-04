@@ -68,6 +68,22 @@ impl StringTable {
             StringRef::Temp(lit) => Ok(lit),
         }
     }
+
+    /// The bytes of a string, without allocating or touching reference counts. The null string
+    /// is `None`.
+    pub fn bytes<'a>(&'a self, id: &'a StringRef) -> anyhow::Result<Option<&'a [u8]>> {
+        match id {
+            StringRef::Id(0) => Ok(None),
+            StringRef::Id(id) => {
+                let bytes = usize::try_from(*id)
+                    .ok()
+                    .and_then(|id| self.data.get(id..))
+                    .ok_or_else(|| anyhow::format_err!("No string with id {id}"))?;
+                Ok(Some(CStr::from_bytes_until_nul(bytes)?.to_bytes()))
+            }
+            StringRef::Temp(lit) => Ok(lit.as_bytes()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]

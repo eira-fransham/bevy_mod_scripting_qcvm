@@ -1956,7 +1956,8 @@ fn builtin_argument_sizes_are_ignored() {
     parse_arg_sizes(c"cvar".into(), -45, MAX_ARGS as i32 + 1, &sizes).unwrap_err();
 }
 
-/// QuakeC functions' argument sizes are used to copy their arguments, so must be valid.
+/// QuakeC functions' argument sizes are used to copy their arguments. Invalid sizes (e.g. the
+/// zero-sized arguments in Arcane Dimensions' `progs.dat`) are treated as scalars, with a warning.
 #[test]
 fn quakec_argument_sizes_are_checked() {
     let mut sizes = [0; MAX_ARGS];
@@ -1968,10 +1969,17 @@ fn quakec_argument_sizes_are_checked() {
     sizes[2] = 0;
     parse_arg_sizes(c"f".into(), 10, 2, &sizes).unwrap();
 
-    let err = parse_arg_sizes(c"f".into(), 10, 3, &sizes).unwrap_err();
-    assert!(format!("{err}").contains("invalid argument size"), "{err}");
-    sizes[2] = 2;
-    parse_arg_sizes(c"f".into(), 10, 3, &sizes).unwrap_err();
+    for invalid in [0, 2] {
+        sizes[2] = invalid;
+        let args = parse_arg_sizes(c"f".into(), 10, 3, &sizes).unwrap();
+        assert_eq!(
+            args.as_slice(),
+            [ArgSize::Vector, ArgSize::Scalar, ArgSize::Scalar]
+        );
+    }
+
+    // Too many arguments is still an error.
+    parse_arg_sizes(c"f".into(), 10, MAX_ARGS as i32 + 1, &sizes).unwrap_err();
 }
 
 /// `fteqcc` emits definitions with types Quake doesn't know (e.g. `0xe` for the struct array

@@ -1,6 +1,6 @@
 [package]
 name = "qcvm"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 description = "A QuakeC runtime designed to be embedded"
 readme = "README.md"
@@ -33,3 +33,13 @@ bevy_reflect = { workspace = true, optional = true }
 [features]
 default = []
 reflect = ["dep:bevy_reflect"]
+# Logs every executed statement at `debug` level. This is off by default as even when the log level
+# is filtered out, checking it for every statement is measurable.
+trace-ops = []
+
+[dev-dependencies]
+criterion = "0.8"
+
+[[bench]]
+name = "vm"
+harness = false

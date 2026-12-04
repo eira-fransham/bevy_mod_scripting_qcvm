@@ -504,22 +504,15 @@ where
         F: Into<FunctionRef>,
         A: QcParams,
     {
-        let function_def = self
-            .execution
-            .functions
-            .get(function_ref)?
-            .clone()
-            .try_into_qc()
-            .map_err(|def| {
-                anyhow::format_err!("Function {:?} is not a QuakeC function", def.name)
-            })?;
+        let def = self.execution.functions.get(function_ref)?;
+        let function_def = def.as_qc().ok_or_else(|| {
+            anyhow::format_err!("Function {:?} is not a QuakeC function", def.name)
+        })?;
 
         let strings = self.execution.string_table;
         let scalars = self
             .execution
-            .with_args(function_def.name.clone(), args, |mut exec| {
-                exec.execute_def(&function_def)
-            })?;
+            .with_args(&def.name, args, |mut exec| exec.execute_def(function_def))?;
 
         Ok(ReturnValue::new(scalars, strings))
     }

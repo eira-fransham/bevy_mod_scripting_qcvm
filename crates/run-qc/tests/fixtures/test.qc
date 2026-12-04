@@ -109,3 +109,7 @@ entity(entity e) make_cycle = {
 void() hurt_player = {
 	player.health = player.health - 10;
 };
+
+vector() get_offset = {
+	return offset;
+};

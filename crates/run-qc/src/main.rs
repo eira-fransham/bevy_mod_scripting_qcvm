@@ -40,6 +40,13 @@ struct Args {
     #[arg(long)]
     print_globals: bool,
 
+    /// Print the return value as a vector, rather than as a scalar.
+    ///
+    /// QuakeC functions always return three words, and the `progs.dat` doesn't record which
+    /// functions return vectors, so this has to be specified.
+    #[arg(long)]
+    vector: bool,
+
     /// The compiled QuakeC bytecode.
     progs: PathBuf,
 
@@ -683,7 +690,11 @@ fn value_to_json(
         Value::Void | Value::Entity(None) => Json::Null,
         Value::Float(f) => float_to_json(*f),
         Value::Vector(v) => Json::Array(v.to_array().map(float_to_json).into()),
-        Value::String(s) => Json::String(s.to_string_lossy().context("null string")?.into_owned()),
+        // The null string (e.g. an unset string global) is `null`, like other null values.
+        Value::String(s) => match s.to_string_lossy() {
+            Some(s) => Json::String(s.into_owned()),
+            None => Json::Null,
+        },
         Value::Entity(Some(ent)) => entity_to_json(vm, host, *ent, stack)?,
         Value::Function(Function::Index(FunctionIndex(0))) => Json::Null,
         Value::Function(Function::Index(FunctionIndex(index))) => {
@@ -827,7 +838,11 @@ fn main() -> anyhow::Result<()> {
 
     let ret = vm.run(&mut host, function.index, params)?;
 
-    let ret = ret.vector().map(Value::Vector).or_else(|_| ret.scalar())?;
+    let ret = if args.vector {
+        Value::Vector(ret.vector().context("The return value isn't a vector")?)
+    } else {
+        ret.scalar()?
+    };
 
     let ret = value_to_json(&vm, &host, &ret, &mut Vec::new())
         .context("Couldn't print the return value")?;

@@ -18,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.3"
+version = "0.4.4"
 authors = ["Eira Fransham <eira.fransham@gmail.com>"]
 # Needs to be licensed under GPL to be compatible with Quake 1's license.
 license = "GPL-2.0"
@@ -71,3 +71,10 @@ bevy_mod_scripting_display = "0.24"
 bevy_mod_scripting_bindings = "0.24"
 bevy_mod_scripting_asset = "0.24"
 bevy_mod_scripting_world = "0.24"
+
+[dev-dependencies]
+criterion = "0.8"
+
+[[bench]]
+name = "bevy"
+harness = false

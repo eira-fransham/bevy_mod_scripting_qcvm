@@ -1,6 +1,34 @@
-use parking_lot::RwLock;
+use std::cell::RefCell;
+
+use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 
 use crate::progs::{GlobalDef, VmScalar, VmScalarType, VmType};
+
+/// The values of the globals stored in the VM, see [`GlobalRegistry::lock`].
+#[derive(Debug)]
+pub struct GlobalValues(RefCell<Box<[VmScalar]>>);
+
+impl GlobalValues {
+    #[inline]
+    pub fn get_value(&self, index: usize) -> anyhow::Result<VmScalar> {
+        self.0
+            .borrow()
+            .get(index)
+            .cloned()
+            .ok_or_else(|| anyhow::format_err!("Global {index} is out of range"))
+    }
+
+    #[inline]
+    pub fn set_value(&self, index: usize, value: VmScalar) -> anyhow::Result<()> {
+        *self
+            .0
+            .borrow_mut()
+            .get_mut(index)
+            .ok_or_else(|| anyhow::format_err!("Global {index} is out of range"))? = value;
+
+        Ok(())
+    }
+}
 
 /// QuakeC global memory that isn't provided by the host.
 ///
@@ -10,14 +38,18 @@ use crate::progs::{GlobalDef, VmScalar, VmScalarType, VmType};
 /// word (see [`VmScalar::Bits`]), which is typed lazily by whatever reads it. Locals are stored per
 /// call frame instead, see `FunctionExecutionCtx`.
 ///
-/// The values are behind a lock rather than requiring `&mut` access, since QuakeC can be re-entered
-/// from a builtin (e.g. a touch function run by `walkmove`).
+/// The values are behind a re-entrant lock rather than requiring `&mut` access, since QuakeC can be
+/// re-entered from a builtin (e.g. a touch function run by `walkmove`). Running QuakeC locks it once
+/// for the whole call, so that individual accesses only need a (non-atomic) `RefCell` borrow.
 #[derive(Debug)]
 pub struct GlobalRegistry {
     defs: Box<[GlobalDef]>,
     /// The values from the `progs.dat`, used to reset the globals and to initialize locals.
     initial: Box<[VmScalar]>,
-    values: RwLock<Box<[VmScalar]>>,
+    values: ReentrantMutex<GlobalValues>,
+    /// For each address in the globals lump, whether the host may provide the global there (see
+    /// [`GlobalRegistry::is_host`]).
+    host: Box<[bool]>,
 }
 
 impl GlobalRegistry {
@@ -62,7 +94,8 @@ impl GlobalRegistry {
 
         Ok(Self {
             defs: defs.into(),
-            values: RwLock::new(initial.clone().into()),
+            values: ReentrantMutex::new(GlobalValues(RefCell::new(initial.clone().into()))),
+            host: vec![false; initial.len()].into(),
             initial: initial.into(),
         })
     }
@@ -70,6 +103,28 @@ impl GlobalRegistry {
     /// The global definitions, sorted by offset.
     pub fn defs(&self) -> &[GlobalDef] {
         &self.defs
+    }
+
+    /// Whether the host may provide the global at `index`, in which case accesses to it go to the
+    /// host first.
+    #[inline]
+    pub fn is_host(&self, index: usize) -> bool {
+        self.host.get(index).copied().unwrap_or(false)
+    }
+
+    /// The number of globals, i.e. the size of the globals lump in words.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.initial.len()
+    }
+
+    /// Marks addresses that the host may provide (see [`GlobalRegistry::is_host`]).
+    pub fn add_host(&mut self, offsets: impl IntoIterator<Item = usize>) {
+        for offset in offsets {
+            if let Some(host) = self.host.get_mut(offset) {
+                *host = true;
+            }
+        }
     }
 
     /// The value of a global as specified in the `progs.dat`.
@@ -90,28 +145,22 @@ impl GlobalRegistry {
         &self.initial[clamped_range]
     }
 
-    #[inline]
-    pub fn get_value(&self, index: usize) -> anyhow::Result<VmScalar> {
-        self.values
-            .read()
-            .get(index)
-            .cloned()
-            .ok_or_else(|| anyhow::format_err!("Global {index} is out of range"))
+    /// Locks the values for the current thread, for the duration of a call into QuakeC. This is
+    /// re-entrant, so builtins can call back into QuakeC.
+    pub fn lock(&self) -> ReentrantMutexGuard<'_, GlobalValues> {
+        self.values.lock()
     }
 
-    #[inline]
-    pub fn set_value(&self, index: usize, value: VmScalar) -> anyhow::Result<()> {
-        *self
-            .values
-            .write()
-            .get_mut(index)
-            .ok_or_else(|| anyhow::format_err!("Global {index} is out of range"))? = value;
+    pub fn get_value(&self, index: usize) -> anyhow::Result<VmScalar> {
+        self.lock().get_value(index)
+    }
 
-        Ok(())
+    pub fn set_value(&self, index: usize, value: VmScalar) -> anyhow::Result<()> {
+        self.lock().set_value(index, value)
     }
 
     /// Resets every global to its value in the `progs.dat`.
     pub fn reset(&self) {
-        self.values.write().clone_from_slice(&self.initial);
+        self.lock().0.borrow_mut().clone_from_slice(&self.initial);
     }
 }

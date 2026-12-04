@@ -79,7 +79,7 @@ pub(crate) struct FunctionExecutionCtx<'a> {
     ///
     /// > TODO: We should only define globals at all if they are specified in the `progdefs.h` equivalent.
     local_range: Range<usize>,
-    statements: ArcSlice<[Statement]>,
+    statements: &'a [Statement],
     /// The index in the `progs.dat` of the function's first statement.
     first_statement: usize,
 }
@@ -247,11 +247,30 @@ impl FunctionDef {
     }
 }
 
-impl QcFunctionDef {
+/// A QuakeC function (i.e. not a builtin) borrowed from the [`FunctionRegistry`], so that calling
+/// it doesn't need to clone its definition.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct QcFunctionRef<'a> {
+    pub def: &'a FunctionDef,
+    pub body: &'a QcFunctionBody,
+}
+
+impl FunctionDef {
+    /// This function as a QuakeC function, or `None` for builtins.
+    pub(crate) fn as_qc(&self) -> Option<QcFunctionRef<'_>> {
+        match &self.body {
+            FunctionBody::Progs(body) => Some(QcFunctionRef { def: self, body }),
+            FunctionBody::Builtin => None,
+        }
+    }
+}
+
+impl<'a> QcFunctionRef<'a> {
     /// The addresses stored in this function's call frame.
     pub(crate) fn frame_range(&self) -> Range<usize> {
         let locals = &self.body.locals;
         let args_size = self
+            .def
             .args
             .iter()
             .map(|arg| arg.arg_size() as usize)
@@ -268,7 +287,10 @@ impl QcFunctionDef {
         &self,
         mut alloc: impl BumpAllocatorScopeExt<'scope>,
         initial_locals: impl IntoIterator<Item = VmScalar, IntoIter: ExactSizeIterator>,
-    ) -> FunctionExecutionCtx<'scope> {
+    ) -> FunctionExecutionCtx<'scope>
+    where
+        'a: 'scope,
+    {
         let local_range = self.frame_range();
         let local_storage = FixedBumpVec::from_iter_exact_in(
             initial_locals
@@ -285,8 +307,8 @@ impl QcFunctionDef {
         FunctionExecutionCtx {
             local_storage,
             local_range,
-            statements: self.body.statements.clone(),
-            first_statement: usize::try_from(self.offset).unwrap_or_default(),
+            statements: &self.body.statements,
+            first_statement: usize::try_from(self.def.offset).unwrap_or_default(),
         }
     }
 }
@@ -296,6 +318,9 @@ impl QcFunctionDef {
 pub struct FunctionRegistry {
     /// Functions in `progs.dat` order, so that function pointers index into this.
     by_index: Box<[FunctionDef]>,
+    /// The definitions of builtins, by index, so that calling a builtin doesn't need to clone its
+    /// definition.
+    builtins: Box<[Option<BuiltinDef>]>,
     by_name: HashMap<QcString, i32>,
 }
 
@@ -360,7 +385,16 @@ impl FunctionRegistry {
             by_name.entry(def.name.clone()).or_insert(def.index);
         }
 
-        Ok(Self { by_index, by_name })
+        let builtins = by_index
+            .iter()
+            .map(|def| def.clone().try_into_qc().err())
+            .collect();
+
+        Ok(Self {
+            by_index,
+            builtins,
+            by_name,
+        })
     }
 
     /// Get a function by either an index or a name.
@@ -386,6 +420,11 @@ impl FunctionRegistry {
             .ok()
             .and_then(|index| self.by_index.get(index))
             .ok_or_else(|| anyhow::format_err!("Function {func} does not exist"))
+    }
+
+    /// The definition of the builtin with index `index`, if it is a builtin.
+    pub(crate) fn builtin_def(&self, index: i32) -> Option<&BuiltinDef> {
+        self.builtins.get(usize::try_from(index).ok()?)?.as_ref()
     }
 
     /// Get a function by its name.

@@ -228,6 +228,21 @@ fn vector_args() {
     assert_eq!(run_ok(None, &["vector_arg", "[4, 5, 6]"]), "4.0");
 }
 
+/// Return values are scalars unless `--vector` is passed, as the `progs.dat` doesn't say which
+/// functions return vectors.
+#[test]
+fn vector_output() {
+    let globals = Some(r#"{ "offset": [1, 2, 3.5] }"#);
+    assert_eq!(
+        run_ok(globals, &["--vector", "get_offset"]),
+        "[1.0,2.0,3.5]"
+    );
+    // Without `--vector`, only the first component is read.
+    assert_eq!(run_ok(globals, &["get_offset"]), "1.0");
+    // Scalars aren't vectors.
+    assert!(run_err(None, &["--vector", "get_greeting"]).contains("isn't a vector"),);
+}
+
 #[test]
 fn string_args() {
     assert_eq!(run_ok(None, &["string_identity", "hello"]), r#""hello""#);
@@ -352,6 +367,8 @@ fn print_globals() {
     let output: serde_json::Value = serde_json::from_str(&output).unwrap();
     assert_eq!(output["return"], serde_json::json!(-2.0));
     assert_eq!(output["globals"]["player"], serde_json::Value::Null);
+    // Unset strings are the null string.
+    assert_eq!(output["globals"]["greeting"], serde_json::Value::Null);
 }
 
 #[test]

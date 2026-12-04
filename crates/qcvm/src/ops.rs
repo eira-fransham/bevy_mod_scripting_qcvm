@@ -9,7 +9,7 @@ use tracing::debug;
 
 use crate::{
     ANONYMOUS_FUNCTION_NAME, ArgAddr, CallSite, ExecutionCtx, OpResult, QcMemory, QcString,
-    RawArgs, ScopedAlloc, Type, VectorField, function_args,
+    RawArgs, ScopedAlloc, Type, function_args,
     progs::{
         EntityField, EntityRef, FieldPtr, StringRef, VmFunctionRef, VmScalar, VmValue,
         functions::{MAX_ARGS, Statement},
@@ -18,22 +18,8 @@ use crate::{
 };
 
 /// The addresses of the parameter slots that arguments are passed in.
-fn parameter_slots() -> std::ops::Range<i16> {
-    let mut args = function_args().map(|arg| arg.addr as i16);
-    let start = args.next().unwrap_or_default();
-    let end = args.last().unwrap_or(start) + VectorField::FIELDS.len() as i16;
-    start..end
-}
-
-/// Whether two strings have the same contents, for `EQ_S` and `NE_S`.
-///
-/// Quake compares strings with `strcmp`, and string 0 (the null string) is `""`, so unlike
-/// [`QcString`]'s own equality the null string equals the empty string here. QuakeC relies on
-/// this: e.g. `if (self.targetname != "")` is how Arcane Dimensions checks whether a map set
-/// `targetname`.
-fn string_content_eq(a: &QcString, b: &QcString) -> bool {
-    a.as_bytes().unwrap_or_default() == b.as_bytes().unwrap_or_default()
-}
+const PARAMETER_SLOTS: std::ops::Range<i16> =
+    crate::FIRST_ARG_ADDR as i16..(crate::FIRST_ARG_ADDR as usize + MAX_ARGS * 3) as i16;
 
 /// Converts an error accessing an entity field to an error, as there's no fallback for fields.
 fn entity_addr_error(error: AddrError<anyhow::Error>, field: i32) -> anyhow::Error {
@@ -215,7 +201,7 @@ where
 
     pub(crate) fn enter_builtin(
         &mut self,
-        name: QcString,
+        name: &QcString,
         builtin: &dyn ErasedFunction,
         num_args: usize,
     ) -> anyhow::Result<[VmScalar; 3]> {
@@ -248,7 +234,7 @@ where
             .collect::<anyhow::Result<ArrayVec<[VmScalar; 3], MAX_ARGS>>>()?;
 
         let vm_value: VmValue = self
-            .with_memory(name.clone(), RawArgs(params), |ctx| {
+            .with_memory(name, RawArgs(params), |ctx| {
                 builtin.dyn_call(FnCall { execution: ctx })
             })
             .with_context(|| format!("in builtin {}", name))?
@@ -275,6 +261,7 @@ where
         let b = statement.arg2;
         let c = statement.arg3;
 
+        #[cfg(feature = "trace-ops")]
         debug!("{:<12} {:>5} {:>5} {:>5}", op, a, b, c);
 
         Ok(match op {
@@ -301,23 +288,29 @@ where
                             anyhow::bail!("NULL function");
                         }
 
-                        let Ok(def) = self.functions.get_by_index(p.0) else {
+                        let functions = self.functions;
+                        let Ok(def) = functions.get_by_index(p.0) else {
                             anyhow::bail!("NULL function ({})", p.0);
                         };
 
-                        match def.clone().try_into_qc() {
-                            Ok(quakec) => {
+                        match def.as_qc() {
+                            Some(quakec) => {
                                 let site =
                                     CallSite::Statement(self.memory.local.first_statement() + pc);
-                                self.check_num_args(&quakec, num_args, site)?;
+                                self.check_num_args(quakec, num_args, site)?;
 
-                                self.execute_def(&quakec)?
+                                self.execute_def(quakec)?
                             }
-                            Err(builtin) => self.enter_builtin(
-                                builtin.name.clone(),
-                                &*self.context.dyn_builtin(&builtin)?,
-                                num_args,
-                            )?,
+                            None => {
+                                let builtin = functions.builtin_def(def.index).expect(
+                                    "Programmer error: function is neither QuakeC nor a builtin",
+                                );
+                                self.enter_builtin(
+                                    &builtin.name,
+                                    &*self.context.dyn_builtin(builtin)?,
+                                    num_args,
+                                )?
+                            }
                         }
                     }
                     VmFunctionRef::Extern(func) => {
@@ -325,7 +318,7 @@ where
                             anyhow::bail!("NULL function");
                         }
 
-                        self.enter_builtin(ANONYMOUS_FUNCTION_NAME.clone(), &*func, num_args)?
+                        self.enter_builtin(&ANONYMOUS_FUNCTION_NAME, &*func, num_args)?
                     }
                 };
 
@@ -423,11 +416,14 @@ where
     }
 
     fn op_return(&mut self, a: i16, _b: i16, _c: i16) -> anyhow::Result<[VmScalar; 3]> {
-        Ok([
-            self.get_scalar(a).unwrap_or_default(),
-            self.get_scalar(a + 1).unwrap_or_default(),
-            self.get_scalar(a + 2).unwrap_or_default(),
-        ])
+        // `RETURN` always copies three words, even for scalars, so the last two can be past the end
+        // of the globals. Check for that up front rather than building (and discarding) an error.
+        let word = |offset: i16| match usize::try_from(a + offset) {
+            Ok(index) if index < self.globals.len() => self.get_scalar(index).unwrap_or_default(),
+            _ => VmScalar::Void,
+        };
+
+        Ok([word(0), word(1), word(2)])
     }
 
     fn load_scalar(&mut self, entity: i16, field: i16, out_ptr: i16) -> anyhow::Result<()> {
@@ -631,15 +627,30 @@ where
         Ok(())
     }
 
+    /// Whether two strings have the same contents, for `EQ_S` and `NE_S`.
+    ///
+    /// Quake compares strings with `strcmp`, and string 0 (the null string) is `""`, so unlike
+    /// [`QcString`]'s own equality the null string equals the empty string here. QuakeC relies on
+    /// this: e.g. `if (self.targetname != "")` is how Arcane Dimensions checks whether a map set
+    /// `targetname`.
+    fn string_content_eq(&self, a: &StringRef, b: &StringRef) -> anyhow::Result<bool> {
+        if let (StringRef::Id(a), StringRef::Id(b)) = (a, b)
+            && a == b
+        {
+            return Ok(true);
+        }
+
+        let a = self.string_table.bytes(a)?.unwrap_or_default();
+        let b = self.string_table.bytes(b)?.unwrap_or_default();
+        Ok(a == b)
+    }
+
     // EQ_S: Test equality of two strings
     fn op_eq_s(&mut self, s1_ptr: i16, s2_ptr: i16, out_ptr: i16) -> anyhow::Result<()> {
         let s1: StringRef = self.get_scalar(s1_ptr)?;
         let s2: StringRef = self.get_scalar(s2_ptr)?;
 
-        let s1 = self.string_table.get(s1)?;
-        let s2 = self.string_table.get(s2)?;
-
-        self.set(out_ptr, string_content_eq(&s1, &s2))?;
+        self.set(out_ptr, self.string_content_eq(&s1, &s2)?)?;
 
         Ok(())
     }
@@ -685,10 +696,7 @@ where
         let s1: StringRef = self.get_scalar(s1_ptr)?;
         let s2: StringRef = self.get_scalar(s2_ptr)?;
 
-        let s1 = self.string_table.get(s1)?;
-        let s2 = self.string_table.get(s2)?;
-
-        self.set(out_ptr, !string_content_eq(&s1, &s2))?;
+        self.set(out_ptr, !self.string_content_eq(&s1, &s2)?)?;
 
         Ok(())
     }
@@ -731,7 +739,7 @@ where
             return Err(anyhow::Error::msg("Nonzero arg3 to STORE_V"));
         }
 
-        if parameter_slots().contains(&dest_ofs) {
+        if PARAMETER_SLOTS.contains(&dest_ofs) {
             // `qcc` uses `STORE_V` to copy function arguments of any type into the parameter slots,
             // so this has to be an untyped copy of three scalars. Anywhere else, `STORE_V` copies a
             // vector.
@@ -770,9 +778,13 @@ where
 
         let string_ref = self.get_scalar::<_, StringRef>(s_ofs)?;
 
-        let is_null = self.string_table.get(string_ref)?.is_null();
+        // Like Quake (`!a->string || !*PR_GetString(a->string)`), the empty string is false too.
+        let is_false = self
+            .string_table
+            .bytes(&string_ref)?
+            .is_none_or(<[u8]>::is_empty);
 
-        self.set(out_ptr, is_null)
+        self.set(out_ptr, is_false)
     }
 
     // NOT_F: Compare float to 0.0
