@@ -1685,20 +1685,50 @@ fn store_v_into_parameters_is_untyped() {
     assert_eq!(ctx.recorded, [Value::try_from("hello").unwrap()]);
 }
 
-/// Outside of the parameter slots, `STORE_V` copies a vector, so it can't copy other types.
+/// fteqcc copies structs three words at a time with `STORE_V`, so outside of host globals it's an
+/// untyped copy that keeps the type of each word.
 #[test]
-fn store_v_elsewhere_is_typed() {
-    for dest in [1, 900] {
-        let mut p = Program::new();
-        let text = p.string("text", "hello");
-        let (_, result) = run_main(
-            p,
-            vec![stmt(O::StoreV, text, dest, 0), stmt(O::Done, 0, 0, 0)],
-            &mut TestContext::default(),
-        );
-        let error = format!("{:#}", result.unwrap_err());
-        assert!(error.contains("ScalarCastError"), "{error}");
+fn store_v_copies_structs_untyped() {
+    let mut p = Program::new();
+    let text = p.string("text", "hello");
+    let _func = p.function_ptr(1);
+    let _num = p.float("num", 5.);
+    let out = p.vector("out", [0.; 3]);
+    let local = 900;
+    let (vm, result) = run_main(
+        p,
+        vec![
+            stmt(O::StoreV, text, local, 0),
+            stmt(O::StoreV, local, out, 0),
+            stmt(O::Done, 0, 0, 0),
+        ],
+        &mut TestContext::default(),
+    );
+    result.unwrap();
+    for i in 0..3 {
+        assert_eq!(vm.global(out + i).unwrap(), vm.global(text + i).unwrap());
     }
+}
+
+/// Copying non-floats with `STORE_V` is fine, but using them as a vector is still an error.
+#[test]
+fn store_v_copied_non_floats_are_still_typed() {
+    let mut p = Program::new();
+    let text = p.string("text", "hello");
+    let _func = p.function_ptr(1);
+    let _num = p.float("num", 5.);
+    let out = p.vector("out", [0.; 3]);
+    let (_, result) = run_main(
+        p,
+        vec![
+            stmt(O::StoreV, text, 900, 0),
+            stmt(O::AddV, 900, 900, out),
+            stmt(O::Done, 0, 0, 0),
+        ],
+        &mut TestContext::default(),
+    );
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("ScalarCastError"), "{error}");
 }
 
 /// `qcc` sometimes says that functions with arguments have no locals, in which case the arguments

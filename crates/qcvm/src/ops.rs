@@ -739,19 +739,21 @@ where
             return Err(anyhow::Error::msg("Nonzero arg3 to STORE_V"));
         }
 
-        if PARAMETER_SLOTS.contains(&dest_ofs) {
-            // `qcc` uses `STORE_V` to copy function arguments of any type into the parameter slots,
-            // so this has to be an untyped copy of three scalars. Anywhere else, `STORE_V` copies a
-            // vector.
-            //
-            // See https://github.com/id-Software/Quake-Tools/blob/master/qcc/pr_comp.c#L362
-            for i in 0..3 {
-                let value: VmScalar = self.get_scalar(src_ofs + i)?;
-                self.set(dest_ofs + i, value)?;
-            }
-        } else {
+        // A vector provided by the host is read or written as a whole, so it needs a typed copy.
+        let is_host = |ofs: i16| usize::try_from(ofs).is_ok_and(|ofs| self.globals.is_host(ofs));
+
+        // Parameter slots are never host globals, even if the host claims them.
+        if !PARAMETER_SLOTS.contains(&dest_ofs) && (is_host(src_ofs) || is_host(dest_ofs)) {
             let value = self.get_vec3(src_ofs)?;
-            self.set_vec3(dest_ofs, value)?;
+            return self.set_vec3(dest_ofs, value);
+        }
+
+        // Internal values are copied untyped. FTEQCC emits vector stores for e.g. struct copies,
+        // so even though we usually like to fail the typeck fast in `qcvm` we allow the looser
+        // definition here.
+        for i in 0..3 {
+            let value: VmScalar = self.get_scalar(src_ofs + i)?;
+            self.set(dest_ofs + i, value)?;
         }
 
         Ok(())
