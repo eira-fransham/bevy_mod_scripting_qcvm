@@ -7,7 +7,7 @@ use std::{
     collections::VecDeque,
     ffi::{CStr, CString},
     fmt,
-    num::{NonZeroIsize, NonZeroU64},
+    num::{NonZeroIsize, NonZeroU32, NonZeroU64},
     ops::{ControlFlow, Range},
     sync::{Arc, LazyLock},
 };
@@ -1246,15 +1246,15 @@ impl QcType for FunctionIndex {
     }
 }
 
-/// The maximum number of statements executed by a single call into the VM before it is considered
-/// an infinite loop (see `PR_ExecuteProgram` in Quake).
+/// The default maximum number of statements executed by a single call into the VM before it is
+/// considered an infinite loop. See [`VmOptions::max_statements`].
 pub const MAX_OPS_SINGLE_CALL: u32 = 100_000;
 
 /// The maximum depth of nested QuakeC function calls (see `MAX_STACK_DEPTH` in Quake).
 pub const MAX_CALL_DEPTH: usize = 32;
 
 /// Options chosen when the VM is initialized, see [`QcVm::load_with_options`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmOptions {
     /// What happens when a QuakeC function is called with fewer arguments than it takes.
     ///
@@ -1264,6 +1264,21 @@ pub struct VmOptions {
     /// reasons setting this to [`MissingArguments::Stale`] will emulate the buggy vanilla
     /// behavior
     pub missing_arguments: MissingArguments,
+    /// How many statements a single call into the VM (including every QuakeC function it calls)
+    /// may execute before it fails with a runaway loop error.
+    ///
+    /// Defaults to the NetQuake value of 100,000. In practice even the heaviest modern mods
+    /// rarely exceed that, but it may be worth increasing anyway.
+    pub max_statements: NonZeroU32,
+}
+
+impl Default for VmOptions {
+    fn default() -> Self {
+        Self {
+            missing_arguments: MissingArguments::default(),
+            max_statements: const { NonZeroU32::new(MAX_OPS_SINGLE_CALL).unwrap() },
+        }
+    }
 }
 
 /// What happens when a QuakeC function is called with fewer arguments than it takes. See
@@ -1311,10 +1326,10 @@ struct Limits {
     printed_backtrace: Cell<bool>,
 }
 
-impl Default for Limits {
-    fn default() -> Self {
+impl Limits {
+    fn new(max_statements: NonZeroU32) -> Self {
         Self {
-            ops_left: Cell::new(MAX_OPS_SINGLE_CALL),
+            ops_left: Cell::new(max_statements.get()),
             depth: Cell::new(0),
             printed_backtrace: Cell::new(false),
         }
@@ -1568,7 +1583,7 @@ impl QcVm {
         T: QcParams,
         C: ErasedContext,
     {
-        let limits = Limits::default();
+        let limits = Limits::new(self.compat.options.max_statements);
         let global_values = self.progs.globals.lock();
         let scalars = with_pooled_bump(|bump| {
             self.execution_ctx(context, &limits, &global_values, bump, params)
@@ -1590,7 +1605,7 @@ impl QcVm {
         C: ErasedContext,
     {
         let num_params = params.count();
-        let limits = Limits::default();
+        let limits = Limits::new(self.compat.options.max_statements);
         let global_values = self.progs.globals.lock();
         let scalars = with_pooled_bump(|bump| {
             self.execution_ctx(context, &limits, &global_values, bump, params)
@@ -2302,7 +2317,8 @@ where
                 self.print_backtrace(true);
                 self.limits.printed_backtrace.set(true);
                 anyhow::bail!(
-                    "runaway loop error: more than {MAX_OPS_SINGLE_CALL} statements executed"
+                    "runaway loop error: more than {} statements executed",
+                    self.compat.options.max_statements
                 );
             }
 

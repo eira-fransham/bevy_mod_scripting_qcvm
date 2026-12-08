@@ -1530,6 +1530,29 @@ fn runaway_loop() {
     assert!(error.contains("runaway loop"), "{error}");
 }
 
+/// [`VmOptions::max_statements`] sets how many statements a call may run before it is a runaway
+/// loop.
+#[test]
+fn max_statements_option() {
+    let run_with_limit = |max_statements: u32| {
+        let mut p = Program::new();
+        let main = p.function("main", &[], 0, |_| {
+            let mut body = vec![jump(O::Goto, 0, 1); 50];
+            body.push(stmt(O::Done, 0, 0, 0));
+            body
+        });
+        let vm = p.build_with(VmOptions {
+            max_statements: max_statements.try_into().unwrap(),
+            ..VmOptions::default()
+        });
+        run(&vm, &mut TestContext::default(), main).map(|_| ())
+    };
+
+    let error = format!("{:#}", run_with_limit(10).unwrap_err());
+    assert!(error.contains("runaway loop error: more than 10 statements"), "{error}");
+    run_with_limit(100).unwrap();
+}
+
 #[test]
 fn call_depth_limit() {
     let mut p = Program::new();
@@ -1814,6 +1837,7 @@ fn missing_arguments_error_by_default() {
 fn missing_arguments_use_stale_parameters_in_compat() {
     let (vm, [set_param, call_without_args], out) = missing_arguments_program(VmOptions {
         missing_arguments: MissingArguments::Stale,
+        ..VmOptions::default()
     });
 
     run(&vm, &mut TestContext::default(), set_param).unwrap();
