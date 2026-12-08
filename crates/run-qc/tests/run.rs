@@ -6,7 +6,7 @@ use std::{
     process::{Command, Output},
 };
 
-use qcvm::{ErasedAddrInfo, ErasedDefs, QcString, QcVm, Type, VmOptions};
+use qcvm::{BuiltinListDefs, QcString, QcVm, VmOptions};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -71,43 +71,15 @@ fn run_err(globals: Option<&str>, args: &[&str]) -> String {
     String::from_utf8(output.stderr).unwrap()
 }
 
-struct AnyCrc(i32);
-
-impl ErasedDefs for AnyCrc {
-    fn crc(&self) -> i32 {
-        self.0
-    }
-
-    fn global(&self, _: u16, _: Type) -> Option<ErasedAddrInfo> {
-        None
-    }
-
-    fn global_by_name(&self, _: &str) -> Option<ErasedAddrInfo> {
-        None
-    }
-
-    fn globals(&self) -> Vec<ErasedAddrInfo> {
-        Vec::new()
-    }
-
-    fn field(&self, _: u16, _: Type) -> Option<ErasedAddrInfo> {
-        None
-    }
-
-    fn field_by_name(&self, _: &str) -> Option<ErasedAddrInfo> {
-        None
-    }
-
-    fn builtin_name(&self, _: u32) -> Option<&'static str> {
-        None
-    }
-}
-
 /// Loads the fixture, to look up indices and offsets that change whenever it's recompiled.
 fn load_fixture() -> QcVm {
     let bytes = std::fs::read(fixture("test.dat")).unwrap();
-    let crc = i32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    QcVm::load_with_defs(Cursor::new(bytes), &AnyCrc(crc), VmOptions::default()).unwrap()
+    QcVm::load_with_options(
+        Cursor::new(bytes),
+        &BuiltinListDefs(&[]),
+        VmOptions::default(),
+    )
+    .unwrap()
 }
 
 fn function_index(name: &str) -> i32 {

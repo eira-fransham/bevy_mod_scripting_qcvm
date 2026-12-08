@@ -11,8 +11,8 @@ use arrayvec::ArrayVec;
 use strum::VariantArray;
 
 use crate::{
-    Address, EmptyAddress, EntityRef, EntityTypeDef, FieldDef, FieldRef, FunctionIndex, GlobalDef,
-    MAX_ARGS, MissingArguments, QcDefs, QcString, QcVm, ReturnValue, Type, Value, VectorField,
+    AddrDefs, Address, EmptyAddress, EntityRef, EntityTypeDef, FieldDef, FieldRef, FunctionIndex,
+    GlobalDef, MAX_ARGS, MissingArguments, QcString, QcVm, ReturnValue, Type, Value, VectorField,
     VmOptions,
     load::{LoadFn, Progs, def_type, parse_arg_sizes},
     ops::Opcode,
@@ -315,15 +315,11 @@ impl fmt::Display for TestError {
 impl std::error::Error for TestError {}
 
 /// The defs of [`TestContext`]. The CRC is Quake's, as [`real_progs_vm`] loads id1's `progs.dat`.
-enum TestDefs {}
+const TEST_DEFS: AddrDefs<EmptyAddress, TestFieldAddr, EmptyAddress> =
+    AddrDefs::new(Some(TEST_CRC));
 
-impl QcDefs for TestDefs {
-    type GlobalAddr = EmptyAddress;
-    type FieldAddr = TestFieldAddr;
-    type BuiltinAddr = EmptyAddress;
-
-    const CRC: i32 = 5927;
-}
+/// The CRC of [`TEST_DEFS`].
+const TEST_CRC: i32 = 5927;
 
 /// Fields known to the host at compile time. Other fields go through
 /// [`EntityHandle::get_dynamic`].
@@ -578,7 +574,8 @@ impl Context for TestContext {
     type Entity = TestEnt;
     type Function = TestFn;
     type Error = TestError;
-    type Defs = TestDefs;
+    type GlobalAddr = EmptyAddress;
+    type FieldAddr = TestFieldAddr;
 
     fn builtin(&self, def: &crate::BuiltinDef) -> Result<Arc<TestFn>, TestError> {
         Ok(
@@ -1633,7 +1630,7 @@ fn real_progs_vm() -> Option<QcVm> {
         return None;
     };
     let bytes = std::fs::read(path).unwrap();
-    Some(QcVm::load::<TestDefs, _>(std::io::Cursor::new(bytes)).unwrap())
+    Some(QcVm::load(std::io::Cursor::new(bytes), &TEST_DEFS).unwrap())
 }
 
 /// Loads a real `progs.dat` (see [`real_progs_vm`]) and runs `main`.
@@ -1950,7 +1947,7 @@ fn zero_offset_functions_are_unnumbered_builtins() {
     assert!(!vm.functions().get_by_index(0).unwrap().is_builtin());
 }
 
-/// `progs.dat`s whose CRC isn't the defs' [`QcDefs::CRC`] are rejected.
+/// `progs.dat`s whose CRC isn't the defs' [`QcDefs::crc`] are rejected.
 #[test]
 fn progs_crc_must_match_defs() {
     let header = |crc: i32| {
@@ -1959,7 +1956,7 @@ fn progs_crc_must_match_defs() {
         std::io::Cursor::new(bytes)
     };
 
-    let err = QcVm::load::<TestDefs, _>(header(TestDefs::CRC + 1)).unwrap_err();
+    let err = QcVm::load(header(TEST_CRC + 1), &TEST_DEFS).unwrap_err();
     assert!(
         err.to_string()
             .contains("does not match the expected CRC 5927"),
@@ -1967,7 +1964,12 @@ fn progs_crc_must_match_defs() {
     );
 
     // With the right CRC, loading gets past the header (and then fails as there are no lumps).
-    let err = QcVm::load::<TestDefs, _>(header(TestDefs::CRC)).unwrap_err();
+    let err = QcVm::load(header(TEST_CRC), &TEST_DEFS).unwrap_err();
+    assert!(!err.to_string().contains("CRC"), "{err}");
+
+    // Defs without a CRC accept any CRC.
+    let no_crc = AddrDefs::<EmptyAddress, TestFieldAddr, EmptyAddress>::new(None);
+    let err = QcVm::load(header(TEST_CRC + 1), &no_crc).unwrap_err();
     assert!(!err.to_string().contains("CRC"), "{err}");
 }
 

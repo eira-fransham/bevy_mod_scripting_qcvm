@@ -11,9 +11,8 @@ use std::{collections::HashMap, io::Cursor, num::NonZeroU64, path::PathBuf, sync
 use anyhow::{Context as _, bail, format_err};
 use clap::Parser;
 use qcvm::{
-    BuiltinDef, EntityRef, EntityTypeDef, ErasedAddrInfo, ErasedDefs, ErasedEntityHandle, FieldDef,
-    Function, FunctionDef, FunctionIndex, GlobalDef, QcString, QcVm, Type, Value, VmScalarType,
-    VmType,
+    BuiltinDef, BuiltinListDefs, EntityRef, EntityTypeDef, ErasedEntityHandle, FieldDef, Function,
+    FunctionDef, FunctionIndex, GlobalDef, QcString, QcVm, Type, Value, VmScalarType, VmType,
     userdata::{AddrError, ErasedContext, ErasedFunction},
 };
 
@@ -117,42 +116,6 @@ impl FuncSelector {
         } else {
             Ok(Self::Name(s.to_owned()))
         }
-    }
-}
-
-/// Defs that don't know about any globals, fields or builtins, and accept `progs.dat`s with CRC
-/// `crc` (i.e. any `progs.dat`, since we read the CRC from the file itself).
-struct NoDefs {
-    crc: i32,
-}
-
-impl ErasedDefs for NoDefs {
-    fn crc(&self) -> i32 {
-        self.crc
-    }
-
-    fn global(&self, _offset: u16, _ty: Type) -> Option<ErasedAddrInfo> {
-        None
-    }
-
-    fn global_by_name(&self, _name: &str) -> Option<ErasedAddrInfo> {
-        None
-    }
-
-    fn globals(&self) -> Vec<ErasedAddrInfo> {
-        Vec::new()
-    }
-
-    fn field(&self, _offset: u16, _ty: Type) -> Option<ErasedAddrInfo> {
-        None
-    }
-
-    fn field_by_name(&self, _name: &str) -> Option<ErasedAddrInfo> {
-        None
-    }
-
-    fn builtin_name(&self, _number: u32) -> Option<&'static str> {
-        None
     }
 }
 
@@ -295,14 +258,6 @@ impl ErasedContext for Host {
     fn dyn_global_type(&self, _def: u16) -> Option<Type> {
         None
     }
-}
-
-/// Reads the CRC from the header of a `progs.dat` (after the version).
-fn read_crc(bytes: &[u8]) -> anyhow::Result<i32> {
-    let crc = bytes
-        .get(4..8)
-        .ok_or_else(|| format_err!("File is too short to be a progs.dat"))?;
-    Ok(i32::from_le_bytes(crc.try_into().unwrap()))
 }
 
 /// A global or entity field definition.
@@ -796,10 +751,9 @@ fn main() -> anyhow::Result<()> {
 
     let bytes = std::fs::read(&args.progs)
         .with_context(|| format!("Couldn't read {}", args.progs.display()))?;
-    let defs = NoDefs {
-        crc: read_crc(&bytes)?,
-    };
-    let vm = QcVm::load_with_defs(Cursor::new(bytes), &defs, Default::default())
+    // Defs that don't know about any globals, fields or builtins, and accept any CRC.
+    let defs = BuiltinListDefs(&[]);
+    let vm = QcVm::load_with_options(Cursor::new(bytes), &defs, Default::default())
         .with_context(|| format!("Couldn't load {}", args.progs.display()))?;
 
     let mut host = Host::default();
@@ -891,14 +845,6 @@ mod tests {
         assert_eq!(DefKey::parse("4").unwrap(), DefKey::Offset(4));
         assert_eq!(DefKey::parse("foo").unwrap(), DefKey::Name("foo".into()));
         assert!(DefKey::parse("99999").is_err());
-    }
-
-    #[test]
-    fn read_crc_from_header() {
-        let mut header = 6i32.to_le_bytes().to_vec();
-        header.extend(1234i32.to_le_bytes());
-        assert_eq!(read_crc(&header).unwrap(), 1234);
-        assert!(read_crc(&header[..6]).is_err());
     }
 
     #[test]

@@ -133,9 +133,9 @@ impl Progs {
     /// Loads all data from a `progs.dat` file.
     ///
     /// This returns objects representing the necessary context to execute QuakeC bytecode.
-    /// `expected_crc` is the CRC of the `progdefs.h` the host expects (see
-    /// [`QcDefs::CRC`](crate::QcDefs::CRC)).
-    pub fn load<R>(mut src: R, expected_crc: i32) -> anyhow::Result<Progs>
+    /// `expected_crc` is the CRC of the `progdefs.h` the host expects, or `None` to accept any
+    /// (see [`QcDefs::crc`](crate::QcDefs::crc)).
+    pub fn load<R>(mut src: R, expected_crc: Option<i32>) -> anyhow::Result<Progs>
     where
         R: Read + Seek,
     {
@@ -147,7 +147,9 @@ impl Progs {
         // Quake only uses the CRC to check compatibility with `progdefs.h`, i.e. the layout of the
         // globals and fields that the engine accesses directly.
         let crc = src.read_i32::<LittleEndian>()?;
-        if crc != expected_crc {
+        if let Some(expected_crc) = expected_crc
+            && crc != expected_crc
+        {
             anyhow::bail!(
                 "progs CRC {crc} does not match the expected CRC {expected_crc}: this progs.dat uses an \
                  incompatible global/field layout"

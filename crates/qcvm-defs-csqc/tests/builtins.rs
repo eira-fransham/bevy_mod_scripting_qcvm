@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use qcvm::{BuiltinAddress, ErasedDefs, strum::VariantArray};
+use qcvm::{BuiltinAddress, QcDefs, strum::VariantArray};
 use qcvm_defs_csqc::{BuiltinAddr, Csqc, builtins::NAMED_BUILTINS};
 
 #[test]

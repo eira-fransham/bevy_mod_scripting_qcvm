@@ -22,7 +22,7 @@ fn real_progs_vm() -> Option<QcVm> {
         return None;
     };
     let bytes = std::fs::read(path).unwrap();
-    Some(QcVm::load::<Quake1, _>(std::io::Cursor::new(bytes)).unwrap())
+    Some(QcVm::load(std::io::Cursor::new(bytes), &Quake1).unwrap())
 }
 
 /// Every builtin in a real `progs.dat` (see [`real_progs_vm`]) must be known to [`BuiltinAddr`],

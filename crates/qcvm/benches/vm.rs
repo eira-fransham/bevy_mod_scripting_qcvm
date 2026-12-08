@@ -6,40 +6,13 @@ use std::{hint::black_box, num::NonZeroU64, sync::Arc};
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use qcvm::{
-    BuiltinDef, EntityRef, EntityTypeDef, ErasedAddrInfo, ErasedDefs, MAX_ARGS, QcString, QcVm,
-    Type, Value, VmOptions,
+    BuiltinDef, BuiltinListDefs, EntityRef, EntityTypeDef, MAX_ARGS, QcString, QcVm, Type, Value,
+    VmOptions,
     arrayvec::ArrayVec,
     userdata::{AddrError, ErasedContext, ErasedFunction, FnCall, QcType},
 };
 
 const PROGS: &[u8] = include_bytes!("fixtures/bench.dat");
-
-/// Defs that know nothing, so that every global is either the VM's or the host's (see [`Host`]).
-struct NoDefs(i32);
-
-impl ErasedDefs for NoDefs {
-    fn crc(&self) -> i32 {
-        self.0
-    }
-    fn global(&self, _: u16, _: Type) -> Option<ErasedAddrInfo> {
-        None
-    }
-    fn global_by_name(&self, _: &str) -> Option<ErasedAddrInfo> {
-        None
-    }
-    fn globals(&self) -> Vec<ErasedAddrInfo> {
-        Vec::new()
-    }
-    fn field(&self, _: u16, _: Type) -> Option<ErasedAddrInfo> {
-        None
-    }
-    fn field_by_name(&self, _: &str) -> Option<ErasedAddrInfo> {
-        None
-    }
-    fn builtin_name(&self, _: u32) -> Option<&'static str> {
-        None
-    }
-}
 
 /// `fabs` (#1).
 #[derive(Debug, PartialEq)]
@@ -201,10 +174,11 @@ impl ErasedContext for Host {
 }
 
 fn load() -> QcVm {
-    let crc = i32::from_le_bytes(PROGS[4..8].try_into().unwrap());
-    QcVm::load_with_defs(
+    // Defs that know nothing (and accept any CRC), so that every global is either the VM's or the
+    // host's (see [`Host`]).
+    QcVm::load_with_options(
         std::io::Cursor::new(PROGS),
-        &NoDefs(crc),
+        &BuiltinListDefs(&[]),
         VmOptions::default(),
     )
     .unwrap()

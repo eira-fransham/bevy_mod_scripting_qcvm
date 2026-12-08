@@ -11,22 +11,55 @@
 
 pub use self::{builtins::BuiltinAddr, fields::FieldAddr, globals::GlobalAddr};
 
-use qcvm::QcDefs;
+use qcvm::{AddrDefs, ErasedAddrInfo, QcDefs, Type};
 
 /// The defs of the Quake GPL release (`progdefs.q1`), for `progs.dat`s compiled against id1's
 /// `defs.qc`.
 ///
 /// This is a unit struct rather than an uninhabited enum so that it can be type-erased as an
-/// `Arc<dyn qcvm::ErasedDefs>`.
+/// `Arc<dyn qcvm::QcDefs>`.
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Hash)]
 pub struct Quake1;
 
-impl QcDefs for Quake1 {
-    type GlobalAddr = GlobalAddr;
-    type FieldAddr = FieldAddr;
-    type BuiltinAddr = BuiltinAddr;
+impl Quake1 {
+    /// The CRC of `progs.dat`s compiled against these defs (see [`QcDefs::crc`]).
+    pub const CRC: i32 = 5927;
 
-    const CRC: i32 = 5927;
+    const DEFS: AddrDefs<GlobalAddr, FieldAddr, BuiltinAddr> = AddrDefs::new(Some(Self::CRC));
+}
+
+impl QcDefs for Quake1 {
+    fn crc(&self) -> Option<i32> {
+        Self::DEFS.crc()
+    }
+
+    fn global(&self, offset: u16, ty: Type) -> Option<ErasedAddrInfo> {
+        Self::DEFS.global(offset, ty)
+    }
+
+    fn global_by_name(&self, name: &str) -> Option<ErasedAddrInfo> {
+        Self::DEFS.global_by_name(name)
+    }
+
+    fn globals(&self) -> Vec<ErasedAddrInfo> {
+        Self::DEFS.globals()
+    }
+
+    fn field(&self, offset: u16, ty: Type) -> Option<ErasedAddrInfo> {
+        Self::DEFS.field(offset, ty)
+    }
+
+    fn field_by_name(&self, name: &str) -> Option<ErasedAddrInfo> {
+        Self::DEFS.field_by_name(name)
+    }
+
+    fn builtin_name(&self, number: u32) -> Option<&'static str> {
+        Self::DEFS.builtin_name(number)
+    }
+
+    fn builtins(&self) -> Vec<(u32, &'static str)> {
+        Self::DEFS.builtins()
+    }
 }
 
 /// The builtins of the Quake GPL release, by builtin number.
