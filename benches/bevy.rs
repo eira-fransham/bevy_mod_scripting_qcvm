@@ -16,36 +16,9 @@ use bevy_mod_scripting_bindings::{
 use bevy_mod_scripting_qcvm::{QcEntity, QcScriptingPlugin, QcVmConfig, QcVmContext, QcWorldspawn};
 use bevy_mod_scripting_script::ScriptAttachment;
 use criterion::{Criterion, criterion_group, criterion_main};
-use qcvm::{ErasedAddrInfo, ErasedDefs, QcString, Type};
+use qcvm::{BuiltinListDefs, QcString};
 
 const PROGS: &[u8] = include_bytes!("../crates/qcvm/benches/fixtures/bench.dat");
-
-/// Defs that know nothing: `self` and `time` are configured as host globals instead.
-struct NoDefs(i32);
-
-impl ErasedDefs for NoDefs {
-    fn crc(&self) -> i32 {
-        self.0
-    }
-    fn global(&self, _: u16, _: Type) -> Option<ErasedAddrInfo> {
-        None
-    }
-    fn global_by_name(&self, _: &str) -> Option<ErasedAddrInfo> {
-        None
-    }
-    fn globals(&self) -> Vec<ErasedAddrInfo> {
-        Vec::new()
-    }
-    fn field(&self, _: u16, _: Type) -> Option<ErasedAddrInfo> {
-        None
-    }
-    fn field_by_name(&self, _: &str) -> Option<ErasedAddrInfo> {
-        None
-    }
-    fn builtin_name(&self, _: u32) -> Option<&'static str> {
-        None
-    }
-}
 
 /// The namespace that builtins are registered in.
 struct Builtins;
@@ -157,11 +130,16 @@ fn setup() -> (bevy_app::App, QcVmContext, ScriptAttachment) {
         .id();
     world.insert_resource(SelfEntity(player));
 
-    let crc = i32::from_le_bytes(PROGS[4..8].try_into().unwrap());
-    let defs: &'static NoDefs = Box::leak(Box::new(NoDefs(crc)));
-    let config = QcVmConfig::new::<Builtins>(defs).with_host_globals(&["self", "time"]);
-    let vm =
-        qcvm::QcVm::load_with_defs(std::io::Cursor::new(PROGS), defs, Default::default()).unwrap();
+    // Defs that know nothing (and accept any CRC): `self` and `time` are configured as host globals
+    // instead.
+    let config = QcVmConfig::new::<Builtins>(std::sync::Arc::new(BuiltinListDefs(&[])))
+        .with_host_globals(&["self", "time"]);
+    let vm = qcvm::QcVm::load_with_options(
+        std::io::Cursor::new(PROGS),
+        &*config.defs,
+        Default::default(),
+    )
+    .unwrap();
     let mut context = QcVmContext::new(vm, worldspawn, &config);
 
     // Also register the context with `bevy_mod_scripting`, to run callbacks through its handler.

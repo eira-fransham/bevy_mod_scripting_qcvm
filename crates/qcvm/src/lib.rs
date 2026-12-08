@@ -29,6 +29,7 @@ use crate::{
     userdata::{AddrError, ErasedContext, ErasedFunction, QcType},
 };
 
+mod defs;
 mod entity;
 mod load;
 mod ops;
@@ -47,136 +48,13 @@ pub use strum;
 pub use anyhow::{self, Error};
 
 pub use crate::{
+    defs::{AddrDefs, BuiltinListDefs, ErasedAddrInfo, ExtensionDefs, QcDefs},
     entity::{EntityTypeDef, ScalarFieldDef},
     progs::{
         EntityRef, FieldDef, GlobalDef, VectorField, VmScalarType, VmType,
         functions::{Builtin, BuiltinDef, FunctionDef, FunctionRegistry, MAX_ARGS},
     },
 };
-
-/// The globals, fields and builtins defined by a `defs.qc` (e.g. Quake 1's `progdefs.q1`).
-///
-/// This is implemented by a marker type (usually an uninhabited enum) in a `qcvm-defs-*` crate,
-/// such as `qcvm_defs_quake1::Quake1`. Hosts are generic over a single `QcDefs` type rather than
-/// the three address types separately, as they always come from the same `defs.qc`.
-pub trait QcDefs: Send + Sync + 'static {
-    /// The globals that the host accesses directly.
-    type GlobalAddr: Address;
-    /// The entity fields that the host accesses directly.
-    type FieldAddr: Address;
-    /// The builtins that the host knows by number.
-    type BuiltinAddr: BuiltinAddress;
-
-    /// The CRC of the `progdefs.h` generated from these defs, which `progs.dat`s compiled against
-    /// them carry. `progs.dat`s with a different CRC are rejected when loading, as their global
-    /// and field layout is incompatible.
-    const CRC: i32;
-}
-
-/// A global or field address known to an [`ErasedDefs`], with the information that
-/// [`Address`] provides for typed addresses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ErasedAddrInfo {
-    /// The offset of the address (see [`Address::to_u16`]).
-    pub offset: u16,
-    /// The name of the address (see [`Address::name`]).
-    pub name: &'static str,
-    /// The type of values at the address (see [`Address::type_`]).
-    pub type_: Type,
-    /// For components of vectors, the offset of the vector, and otherwise `offset` (see
-    /// [`Address::vector_field_or_scalar`]).
-    pub vector_root: u16,
-    /// For components of vectors, which component this is, and otherwise
-    /// [`VectorField::XOrScalar`] (see [`Address::vector_field_or_scalar`]).
-    pub vector_field: VectorField,
-}
-
-impl ErasedAddrInfo {
-    /// The information about the typed address `addr`.
-    pub fn new<A: Address>(addr: &A) -> Self {
-        let (root, field) = addr.vector_field_or_scalar();
-        Self {
-            offset: addr.to_u16(),
-            name: addr.name(),
-            type_: addr.type_(),
-            vector_root: root.to_u16(),
-            vector_field: field,
-        }
-    }
-}
-
-/// A type-erased [`QcDefs`], so that hosts can choose the defs of each VM at runtime.
-///
-/// This is implemented for every [`QcDefs`], so e.g. `Arc::new(qcvm_defs_quake1::Quake1)` can be
-/// used as an `&dyn ErasedDefs`.
-pub trait ErasedDefs: Send + Sync + 'static {
-    /// The CRC of the defs (see [`QcDefs::CRC`]).
-    fn crc(&self) -> i32;
-
-    /// The global at `offset` that has type `ty` (see [`Address::from_u16_typed`]).
-    fn global(&self, offset: u16, ty: Type) -> Option<ErasedAddrInfo>;
-
-    /// The global named `name` (see [`Address::from_name`]).
-    fn global_by_name(&self, name: &str) -> Option<ErasedAddrInfo>;
-
-    /// Every global in the defs, including the components of vectors (see
-    /// [`strum::VariantArray::VARIANTS`]).
-    fn globals(&self) -> Vec<ErasedAddrInfo>;
-
-    /// The entity field at `offset` that has type `ty` (see [`Address::from_u16_typed`]).
-    fn field(&self, offset: u16, ty: Type) -> Option<ErasedAddrInfo>;
-
-    /// The entity field named `name` (see [`Address::from_name`]).
-    fn field_by_name(&self, name: &str) -> Option<ErasedAddrInfo>;
-
-    /// The canonical name of builtin number `number`, if it is known to the defs (see
-    /// [`BuiltinAddress::from_number`]).
-    fn builtin_name(&self, number: u32) -> Option<&'static str>;
-}
-
-impl<D> ErasedDefs for D
-where
-    D: QcDefs,
-{
-    fn crc(&self) -> i32 {
-        D::CRC
-    }
-
-    fn global(&self, offset: u16, ty: Type) -> Option<ErasedAddrInfo> {
-        D::GlobalAddr::from_u16_typed(offset, ty).map(|addr| ErasedAddrInfo::new(&addr))
-    }
-
-    fn global_by_name(&self, name: &str) -> Option<ErasedAddrInfo> {
-        D::GlobalAddr::from_name(name).map(|addr| ErasedAddrInfo::new(&addr))
-    }
-
-    fn globals(&self) -> Vec<ErasedAddrInfo> {
-        <D::GlobalAddr as strum::VariantArray>::VARIANTS
-            .iter()
-            .map(ErasedAddrInfo::new)
-            .collect()
-    }
-
-    fn field(&self, offset: u16, ty: Type) -> Option<ErasedAddrInfo> {
-        D::FieldAddr::from_u16_typed(offset, ty).map(|addr| ErasedAddrInfo::new(&addr))
-    }
-
-    fn field_by_name(&self, name: &str) -> Option<ErasedAddrInfo> {
-        D::FieldAddr::from_name(name).map(|addr| ErasedAddrInfo::new(&addr))
-    }
-
-    fn builtin_name(&self, number: u32) -> Option<&'static str> {
-        D::BuiltinAddr::from_number(number).map(|addr| addr.name())
-    }
-}
-
-impl fmt::Debug for dyn ErasedDefs {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ErasedDefs")
-            .field("crc", &self.crc())
-            .finish_non_exhaustive()
-    }
-}
 
 /// For each offset, the scalar and vector addresses at that offset (if any).
 ///
@@ -1507,16 +1385,15 @@ pub(crate) static ANONYMOUS_FUNCTION_NAME: LazyLock<QcString> =
     LazyLock::new(|| QcString::from_cstr(c"{anonymous}"));
 
 impl QcVm {
-    /// Load the runtime from a `progs.dat` file compiled against the defs `D`, with the default
+    /// Load the runtime from a `progs.dat` file compiled against `defs`, with the default
     /// (strict) [`VmOptions`].
     ///
-    /// This fails if the `progs.dat`'s CRC isn't [`QcDefs::CRC`].
-    pub fn load<D, R>(bytes: R) -> anyhow::Result<Self>
+    /// This fails if the `progs.dat`'s CRC isn't [`QcDefs::crc`] (unless that is `None`).
+    pub fn load<R>(bytes: R, defs: &dyn QcDefs) -> anyhow::Result<Self>
     where
-        D: QcDefs,
         R: std::io::Read + std::io::Seek,
     {
-        Self::load_with_options::<D, R>(bytes, VmOptions::default())
+        Self::load_with_options(bytes, defs, VmOptions::default())
     }
 
     /// Marks addresses that the host may provide globals at, in addition to the globals of the
@@ -1531,31 +1408,12 @@ impl QcVm {
             .add_host(offsets.into_iter().map(usize::from));
     }
 
-    /// Load the runtime from a `progs.dat` file compiled against the defs `D`, with the given
-    /// options.
+    /// Load the runtime from a `progs.dat` file compiled against `defs`, with the given options.
     ///
-    /// This fails if the `progs.dat`'s CRC isn't [`QcDefs::CRC`].
-    pub fn load_with_options<D, R>(bytes: R, options: VmOptions) -> anyhow::Result<Self>
-    where
-        D: QcDefs,
-        R: std::io::Read + std::io::Seek,
-    {
-        let mut vm = Self::from_progs(Progs::load(bytes, D::CRC)?, options);
-        vm.add_host_globals(
-            <D::GlobalAddr as VariantArray>::VARIANTS
-                .iter()
-                .map(Address::to_u16),
-        );
-        Ok(vm)
-    }
-
-    /// Load the runtime from a `progs.dat` file compiled against the type-erased defs `defs`,
-    /// with the given options.
-    ///
-    /// This fails if the `progs.dat`'s CRC isn't [`ErasedDefs::crc`].
-    pub fn load_with_defs<R>(
+    /// This fails if the `progs.dat`'s CRC isn't [`QcDefs::crc`] (unless that is `None`).
+    pub fn load_with_options<R>(
         bytes: R,
-        defs: &dyn ErasedDefs,
+        defs: &dyn QcDefs,
         options: VmOptions,
     ) -> anyhow::Result<Self>
     where

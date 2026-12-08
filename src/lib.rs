@@ -11,7 +11,7 @@
 //!
 //! To add builtins to a VM, register callbacks with `NamespaceBuilder` in its
 //! [`QcVmConfig::builtin_namespace`]. Builtins whose number is known to the defs (see
-//! [`qcvm::ErasedDefs::builtin_name`]) are looked up by their canonical name, and other builtins
+//! [`qcvm::QcDefs::builtin_name`]) are looked up by their canonical name, and other builtins
 //! are looked up by the name in the `progs.dat`. Fields are accessed using the `get` and `set` of
 //! `MagicFunctions`, where globals are accessed using `QcWorldspawn` reflect references and fields
 //! are accessed using `QcEntity`. In the rare case that fields need to be accessed on worldspawn
@@ -64,8 +64,8 @@ use bevy_mod_scripting_core::{
 use bevy_mod_scripting_script::ScriptAttachment;
 use bevy_reflect::{PartialReflect, Reflect, std_traits::ReflectDefault};
 use qcvm::{
-    ArgError, EntityRef, EntityTypeDef, ErasedDefs, ErasedEntityHandle, FieldDef, FunctionIndex,
-    FunctionRef, QcParams, Type, VectorField, anyhow,
+    ArgError, EntityRef, EntityTypeDef, ErasedEntityHandle, FieldDef, FunctionIndex, FunctionRef,
+    QcDefs, QcParams, Type, VectorField, anyhow,
     arrayvec::ArrayVec,
     userdata::{AddrError, ErasedContext, ErasedFunction, FnCall, QcType},
 };
@@ -117,7 +117,7 @@ impl Default for QcScriptingPlugin {
 pub struct QcVmConfig {
     /// The defs that the `progs.dat` is compiled against, e.g. `qcvm_defs_quake1::Quake1`.
     /// `progs.dat`s with a different CRC fail to load.
-    pub defs: &'static dyn ErasedDefs,
+    pub defs: Arc<dyn QcDefs>,
     /// The namespace (as for `NamespaceBuilder`, i.e. the [`TypeId`] of a type) that builtins are
     /// looked up in.
     pub builtin_namespace: TypeId,
@@ -165,7 +165,7 @@ impl fmt::Debug for QcVmConfig {
 impl QcVmConfig {
     /// A configuration for `progs.dat`s compiled against `defs`, with builtins registered in the
     /// namespace `N` and the default (strict) options.
-    pub fn new<N: 'static>(defs: &'static dyn ErasedDefs) -> Self {
+    pub fn new<N: 'static>(defs: Arc<dyn QcDefs>) -> Self {
         Self {
             defs,
             builtin_namespace: TypeId::of::<N>(),
@@ -674,7 +674,7 @@ fn interop_error_to_addr_error<T>(
 /// canonical name from `defs`, as `progs.dat`s can rename or alias builtins (e.g. LibreQuake's
 /// `bprint_e = #23`). Unknown numbers (e.g. extensions) are registered by the name in the
 /// `progs.dat`.
-fn builtin_name<'a, T>(defs: &dyn ErasedDefs, def: &'a qcvm::FunctionDef<T>) -> Cow<'a, str> {
+fn builtin_name<'a, T>(defs: &dyn QcDefs, def: &'a qcvm::FunctionDef<T>) -> Cow<'a, str> {
     match def.builtin_number().and_then(|n| defs.builtin_name(n)) {
         Some(name) => name.into(),
         None => def.name.to_string_lossy().unwrap_or_default(),
@@ -828,7 +828,7 @@ impl ErasedContext for BevyScriptContext {
         let function_registry = world.script_function_registry();
         let function_registry = function_registry.read();
 
-        let def_name = builtin_name(self.context.defs, def);
+        let def_name = builtin_name(&*self.context.defs, def);
 
         let func = function_registry
             .get_function(self.context.builtin_namespace, def_name.clone())
@@ -1414,7 +1414,7 @@ struct VmCaches {
 }
 
 impl VmCaches {
-    fn new(vm: &mut qcvm::QcVm, defs: &dyn ErasedDefs, host_global_names: &[&str]) -> Self {
+    fn new(vm: &mut qcvm::QcVm, defs: &dyn QcDefs, host_global_names: &[&str]) -> Self {
         let host_globals = HostGlobals::new(vm, defs, host_global_names);
         host_globals.register(vm);
 
@@ -1528,7 +1528,7 @@ struct HostGlobals {
 }
 
 impl HostGlobals {
-    fn new(vm: &qcvm::QcVm, defs: &dyn ErasedDefs, names: &[&str]) -> Self {
+    fn new(vm: &qcvm::QcVm, defs: &dyn QcDefs, names: &[&str]) -> Self {
         let mut out = Self::default();
         if names.is_empty() {
             return out;
@@ -1614,7 +1614,7 @@ pub struct QcVmContext {
     /// If `true`, special arguments (see the callback handler) can't be written by QuakeC.
     pub special_args_immutable: bool,
     /// The defs that the `progs.dat` is compiled against (see [`QcVmConfig::defs`]).
-    pub defs: &'static dyn ErasedDefs,
+    pub defs: Arc<dyn QcDefs>,
     /// The namespace that builtins are looked up in (see [`QcVmConfig::builtin_namespace`]).
     pub builtin_namespace: TypeId,
     /// What happens when QuakeC uses an entity that no longer exists (see
@@ -1637,7 +1637,7 @@ struct WeakQcVmContext {
     reflect_to_value: ReflectToValue,
     worldspawn: Entity,
     special_args_immutable: bool,
-    defs: &'static dyn ErasedDefs,
+    defs: Arc<dyn QcDefs>,
     builtin_namespace: TypeId,
     removed_entities: RemovedEntities,
     attachment: Option<ScriptAttachment>,
@@ -1653,7 +1653,7 @@ impl WeakQcVmContext {
             reflect_to_value: self.reflect_to_value,
             worldspawn: self.worldspawn,
             special_args_immutable: self.special_args_immutable,
-            defs: self.defs,
+            defs: self.defs.clone(),
             builtin_namespace: self.builtin_namespace,
             removed_entities: self.removed_entities,
             attachment: self.attachment.clone(),
@@ -1706,13 +1706,13 @@ impl QcVmContext {
     /// Creates a context for `vm`, with globals stored on `worldspawn` and the defs and builtins of
     /// `config`.
     pub fn new(mut vm: qcvm::QcVm, worldspawn: Entity, config: &QcVmConfig) -> Self {
-        let caches = VmCaches::new(&mut vm, config.defs, config.host_globals);
+        let caches = VmCaches::new(&mut vm, &*config.defs, config.host_globals);
         Self {
             vm: Arc::new(parking_lot::RwLock::new(vm)),
             reflect_to_value: default_reflect_to_value,
             worldspawn,
             special_args_immutable: false,
-            defs: config.defs,
+            defs: config.defs.clone(),
             builtin_namespace: config.builtin_namespace,
             removed_entities: config.removed_entities,
             attachment: None,
@@ -1741,7 +1741,8 @@ impl QcVmContext {
     /// sending a message that is handled by a system).
     pub fn replace_vm(&self, mut vm: qcvm::QcVm) {
         let mut current = self.vm.write();
-        *self.caches.write() = Arc::new(VmCaches::new(&mut vm, self.defs, self.host_global_names));
+        *self.caches.write() =
+            Arc::new(VmCaches::new(&mut vm, &*self.defs, self.host_global_names));
         *current = vm;
         self.functions.clear();
     }
@@ -1752,7 +1753,7 @@ impl QcVmContext {
             reflect_to_value: self.reflect_to_value,
             worldspawn: self.worldspawn,
             special_args_immutable: self.special_args_immutable,
-            defs: self.defs,
+            defs: self.defs.clone(),
             builtin_namespace: self.builtin_namespace,
             removed_entities: self.removed_entities,
             attachment: self.attachment.clone(),
@@ -1808,7 +1809,7 @@ impl QcVmContext {
             .map_err(|e| InteropError::string(format!("No QuakeC function #{index}: {e}")))?;
 
         let registered = if def.is_builtin() {
-            let name = builtin_name(self.defs, def);
+            let name = builtin_name(&*self.defs, def);
             thread_context().ok().and_then(|ctx| {
                 ctx.world
                     .script_function_registry()
@@ -1970,7 +1971,7 @@ impl QcVmContext {
         else {
             return false;
         };
-        let name = builtin_name(self.defs, def).into_owned();
+        let name = builtin_name(&*self.defs, def).into_owned();
         registry
             .read()
             .get_function(self.builtin_namespace, name)
@@ -2130,9 +2131,9 @@ impl IntoScriptPluginParams for QcScriptingPlugin {
                 )
             })?;
             let vm_config = vm_config(worldspawn)?;
-            let vm = qcvm::QcVm::load_with_defs(
+            let vm = qcvm::QcVm::load_with_options(
                 std::io::Cursor::new(content),
-                vm_config.defs,
+                &*vm_config.defs,
                 vm_config.options.clone(),
             )
             .map_err(qc_interop_error)?;
@@ -2163,9 +2164,9 @@ impl IntoScriptPluginParams for QcScriptingPlugin {
             // The read guard has to be dropped before `replace_vm`, which would otherwise wait
             // for it forever.
             let options = previous_context.vm().options().clone();
-            let vm = qcvm::QcVm::load_with_defs(
+            let vm = qcvm::QcVm::load_with_options(
                 std::io::Cursor::new(content),
-                previous_context.defs,
+                &*previous_context.defs,
                 options,
             )
             .map_err(qc_interop_error)?;
@@ -2243,23 +2244,19 @@ mod tests {
 
     use super::*;
 
+    /// The CRC of [`EMPTY_DEFS`].
+    const EMPTY_CRC: i32 = 1234;
+
     /// Defs with no globals, fields or builtins.
-    struct EmptyDefs;
+    const EMPTY_DEFS: qcvm::AddrDefs<qcvm::EmptyAddress, qcvm::EmptyAddress, qcvm::EmptyAddress> =
+        qcvm::AddrDefs::new(Some(EMPTY_CRC));
 
-    impl qcvm::QcDefs for EmptyDefs {
-        type GlobalAddr = qcvm::EmptyAddress;
-        type FieldAddr = qcvm::EmptyAddress;
-        type BuiltinAddr = qcvm::EmptyAddress;
-
-        const CRC: i32 = 1234;
-    }
-
-    /// A `progs.dat` with no code, compiled against [`EmptyDefs`].
+    /// A `progs.dat` with no code, compiled against [`EMPTY_DEFS`].
     fn empty_progs() -> Vec<u8> {
         const HEADER_SIZE: i32 = 4 + 4 + 6 * 8 + 4;
         let mut bytes = Vec::new();
         bytes.extend(6i32.to_le_bytes());
-        bytes.extend(<EmptyDefs as qcvm::QcDefs>::CRC.to_le_bytes());
+        bytes.extend(EMPTY_CRC.to_le_bytes());
         // Statements, global defs, field defs, functions, strings (just the null string), globals.
         for (offset, count) in [
             (HEADER_SIZE + 1, 0i32),
@@ -2279,10 +2276,10 @@ mod tests {
     }
 
     fn context(worldspawn: Entity) -> QcVmContext {
-        let config = QcVmConfig::new::<QcWorldspawn>(&EmptyDefs);
-        let vm = qcvm::QcVm::load_with_defs(
+        let config = QcVmConfig::new::<QcWorldspawn>(Arc::new(EMPTY_DEFS));
+        let vm = qcvm::QcVm::load_with_options(
             std::io::Cursor::new(empty_progs()),
-            config.defs,
+            &*config.defs,
             Default::default(),
         )
         .unwrap();
@@ -2369,7 +2366,7 @@ mod tests {
 
     #[test]
     fn removed_entities_default_to_an_error() {
-        let config = QcVmConfig::new::<QcWorldspawn>(&EmptyDefs);
+        let config = QcVmConfig::new::<QcWorldspawn>(Arc::new(EMPTY_DEFS));
         assert_eq!(config.removed_entities, RemovedEntities::Error);
         assert_eq!(
             config
@@ -2464,18 +2461,15 @@ mod tests {
 
     #[test]
     fn loading_checks_the_defs_crc() {
-        struct OtherDefs;
-        impl qcvm::QcDefs for OtherDefs {
-            type GlobalAddr = qcvm::EmptyAddress;
-            type FieldAddr = qcvm::EmptyAddress;
-            type BuiltinAddr = qcvm::EmptyAddress;
-            const CRC: i32 = 4321;
-        }
+        let other_defs =
+            qcvm::AddrDefs::<qcvm::EmptyAddress, qcvm::EmptyAddress, qcvm::EmptyAddress>::new(
+                Some(4321),
+            );
 
         assert!(
-            qcvm::QcVm::load_with_defs(
+            qcvm::QcVm::load_with_options(
                 std::io::Cursor::new(empty_progs()),
-                &OtherDefs,
+                &other_defs,
                 Default::default()
             )
             .is_err()
@@ -2484,7 +2478,7 @@ mod tests {
 
     // Function values and callbacks through `bevy_mod_scripting` ==================================
 
-    /// A hand-assembled `progs.dat` for [`EmptyDefs`] (so every global is stored in the VM):
+    /// A hand-assembled `progs.dat` for [`EMPTY_DEFS`] (so every global is stored in the VM):
     ///
     /// ```c
     /// float fortytwo = 42;
@@ -2537,7 +2531,7 @@ mod tests {
             (0, string(""), 0, [0u8; 8]),
             (1, string("answer"), 0, [0; 8]),
             (3, string("inner"), 0, [0; 8]),
-            // Builtin #1, which isn't known to `EmptyDefs` so it's looked up by name.
+            // Builtin #1, which isn't known to `EMPTY_DEFS` so it's looked up by name.
             (-1, string("call_back"), 1, [1, 0, 0, 0, 0, 0, 0, 0]),
             (5, string("outer"), 0, [0; 8]),
         ];
@@ -2565,7 +2559,7 @@ mod tests {
         )
     }
 
-    /// Assembles a `progs.dat` for [`EmptyDefs`] from its lumps. Defs are `(type, offset, name)`
+    /// Assembles a `progs.dat` for [`EMPTY_DEFS`] from its lumps. Defs are `(type, offset, name)`
     /// and functions are `(first statement, name, number of parameters, parameter sizes)`, where
     /// names are offsets into `strings`. Each field def is one entity field.
     fn assemble_progs(
@@ -2619,7 +2613,7 @@ mod tests {
         const HEADER_SIZE: usize = 4 + 4 + 6 * 8 + 4;
         let mut header = Vec::new();
         header.extend(6i32.to_le_bytes());
-        header.extend(<EmptyDefs as qcvm::QcDefs>::CRC.to_le_bytes());
+        header.extend(EMPTY_CRC.to_le_bytes());
         let mut body = Vec::new();
         for (bytes, count) in &lumps {
             header.extend(((HEADER_SIZE + body.len()) as i32).to_le_bytes());
@@ -2663,10 +2657,10 @@ mod tests {
 
         let worldspawn = world.spawn((QcWorldspawn, QcEntity)).id();
         let attachment = ScriptAttachment::EntityScript(worldspawn, bevy_asset::Handle::default());
-        let config = QcVmConfig::new::<TestBuiltins>(&EmptyDefs);
-        let vm = qcvm::QcVm::load_with_defs(
+        let config = QcVmConfig::new::<TestBuiltins>(Arc::new(EMPTY_DEFS));
+        let vm = qcvm::QcVm::load_with_options(
             std::io::Cursor::new(function_progs()),
-            config.defs,
+            &*config.defs,
             Default::default(),
         )
         .unwrap();
@@ -2776,7 +2770,7 @@ mod tests {
 
     // Removed entities ============================================================================
 
-    /// A hand-assembled `progs.dat` for [`EmptyDefs`] with one entity field, which uses an entity
+    /// A hand-assembled `progs.dat` for [`EMPTY_DEFS`] with one entity field, which uses an entity
     /// that the host has removed:
     ///
     /// ```c
@@ -2860,7 +2854,7 @@ mod tests {
         };
         let functions = [
             (0, string(""), 0, [0u8; 8]),
-            // Builtins which aren't known to `EmptyDefs`, so they're looked up by name.
+            // Builtins which aren't known to `EMPTY_DEFS`, so they're looked up by name.
             (-1, string("get_removed"), 0, [0; 8]),
             (-2, string("takes_entity"), 1, [1, 0, 0, 0, 0, 0, 0, 0]),
             (-3, string("takes_two"), 2, [1, 1, 0, 0, 0, 0, 0, 0]),
@@ -2971,11 +2965,11 @@ mod tests {
         }
 
         let attachment = ScriptAttachment::EntityScript(worldspawn, bevy_asset::Handle::default());
-        let config =
-            QcVmConfig::new::<RemovedBuiltins>(&EmptyDefs).with_removed_entities(removed_entities);
-        let vm = qcvm::QcVm::load_with_defs(
+        let config = QcVmConfig::new::<RemovedBuiltins>(Arc::new(EMPTY_DEFS))
+            .with_removed_entities(removed_entities);
+        let vm = qcvm::QcVm::load_with_options(
             std::io::Cursor::new(removed_progs()),
-            config.defs,
+            &*config.defs,
             Default::default(),
         )
         .unwrap();
@@ -3078,11 +3072,12 @@ mod tests {
             .get = get;
 
         let worldspawn = world.spawn((QcWorldspawn, QcEntity)).id();
-        let config = QcVmConfig::new::<TestBuiltins>(&EmptyDefs).with_host_globals(&["fortytwo"]);
+        let config =
+            QcVmConfig::new::<TestBuiltins>(Arc::new(EMPTY_DEFS)).with_host_globals(&["fortytwo"]);
         let load = || {
-            qcvm::QcVm::load_with_defs(
+            qcvm::QcVm::load_with_options(
                 std::io::Cursor::new(function_progs()),
-                config.defs,
+                &*config.defs,
                 Default::default(),
             )
             .unwrap()
@@ -3102,13 +3097,13 @@ mod tests {
 
     #[test]
     fn host_globals_are_found_by_name() {
-        let vm = qcvm::QcVm::load_with_defs(
+        let vm = qcvm::QcVm::load_with_options(
             std::io::Cursor::new(function_progs()),
-            &EmptyDefs,
+            &EMPTY_DEFS,
             Default::default(),
         )
         .unwrap();
-        let config = QcVmConfig::new::<TestBuiltins>(&EmptyDefs)
+        let config = QcVmConfig::new::<TestBuiltins>(Arc::new(EMPTY_DEFS))
             .with_host_globals(&["fortytwo", "not_defined"]);
         let context = QcVmContext::new(vm, Entity::PLACEHOLDER, &config);
         assert_eq!(
@@ -3127,14 +3122,14 @@ mod tests {
     #[ignore = "Hangs forever, benign in Seismon"]
     fn replacing_the_vm_waits_for_running_quakec() {
         let load = || {
-            qcvm::QcVm::load_with_defs(
+            qcvm::QcVm::load_with_options(
                 std::io::Cursor::new(function_progs()),
-                &EmptyDefs,
+                &EMPTY_DEFS,
                 Default::default(),
             )
             .unwrap()
         };
-        let config = QcVmConfig::new::<TestBuiltins>(&EmptyDefs);
+        let config = QcVmConfig::new::<TestBuiltins>(Arc::new(EMPTY_DEFS));
         let context = QcVmContext::new(load(), Entity::PLACEHOLDER, &config);
         let old: *const qcvm::QcVm = &*context.vm();
 
@@ -3163,9 +3158,9 @@ mod tests {
         let context = context_of(world, &attachment);
         let clone = context.clone();
         let old = with_world(world, || context.function_value(1).unwrap());
-        let vm = qcvm::QcVm::load_with_defs(
+        let vm = qcvm::QcVm::load_with_options(
             std::io::Cursor::new(function_progs()),
-            &EmptyDefs,
+            &EMPTY_DEFS,
             Default::default(),
         )
         .unwrap();

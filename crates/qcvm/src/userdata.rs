@@ -14,17 +14,17 @@ use snafu::Snafu;
 
 use crate::{
     Address, AsErasedContext, BuiltinDef, EntityRef, EntityTypeDef, ErasedEntityHandle,
-    ExecutionCtx, FieldDef, FunctionRef, MAX_ARGS, QcDefs, QcMemory, QcParams, ReturnValue, Type,
-    Value, VectorField, VmType, function_args, progs::VmValue,
+    ExecutionCtx, FieldDef, FunctionRef, MAX_ARGS, QcMemory, QcParams, ReturnValue, Type, Value,
+    VectorField, VmType, function_args, progs::VmValue,
 };
 
 type ErasedAddr = u16;
 
-/// The global address type of the defs of context `C`.
-pub type GlobalAddrOf<C> = <<C as Context>::Defs as QcDefs>::GlobalAddr;
+/// The global address type of context `C`.
+pub type GlobalAddrOf<C> = <C as Context>::GlobalAddr;
 
-/// The field address type of the defs of the context of entity handle `E`.
-pub type FieldAddrOf<E> = <<<E as EntityHandle>::Context as Context>::Defs as QcDefs>::FieldAddr;
+/// The field address type of the context of entity handle `E`.
+pub type FieldAddrOf<E> = <<E as EntityHandle>::Context as Context>::FieldAddr;
 
 /// An error when getting/setting an address
 #[derive(Snafu, Debug, Copy, Clone, PartialEq, Eq)]
@@ -70,8 +70,11 @@ pub trait Context {
     type Function: ?Sized + Function<Context = Self>;
     /// The error that is returned by [`Context::builtin`].
     type Error: std::error::Error;
-    /// The globals, fields and builtins that the host knows about (see [`QcDefs`]).
-    type Defs: QcDefs;
+    /// The globals that the host accesses directly. The VM should be loaded with
+    /// [`QcDefs`](crate::QcDefs) that agree with these (e.g. [`AddrDefs`](crate::AddrDefs)).
+    type GlobalAddr: Address;
+    /// The entity fields that the host accesses directly.
+    type FieldAddr: Address;
 
     /// Given a function definition, get the builtin that it corresponds to (if one exists).
     fn builtin(&self, def: &BuiltinDef) -> Result<Arc<Self::Function>, Self::Error>;
@@ -369,7 +372,7 @@ pub trait EntityHandle: QcType {
         value: Value,
     ) -> Result<(), AddrError<Self::Error>>;
 
-    /// Get a field that isn't one of the context's [`QcDefs::FieldAddr`], i.e. one defined by the
+    /// Get a field that isn't one of the context's [`Context::FieldAddr`], i.e. one defined by the
     /// `progs.dat` itself. `component` is `Some` to get a single component of a vector field.
     ///
     /// By default, this returns [`AddrError::OutOfRange`].
@@ -382,7 +385,7 @@ pub trait EntityHandle: QcType {
         Err(AddrError::OutOfRange)
     }
 
-    /// Set a field that isn't one of the context's [`QcDefs::FieldAddr`], see [`EntityHandle::get_dynamic`].
+    /// Set a field that isn't one of the context's [`Context::FieldAddr`], see [`EntityHandle::get_dynamic`].
     ///
     /// By default, this returns [`AddrError::OutOfRange`].
     fn set_dynamic(

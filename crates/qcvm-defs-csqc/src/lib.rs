@@ -20,19 +20,52 @@ pub mod builtins;
 pub use self::builtins::BuiltinAddr;
 pub use qcvm_defs_quake1::{FieldAddr, GlobalAddr};
 
-use qcvm::QcDefs;
+use qcvm::{AddrDefs, ErasedAddrInfo, QcDefs, Type};
 
 /// The defs of "simple CSQC" `csprogs.dat`s: the Quake 1 system globals and fields, with the core
 /// CSQC builtins.
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Hash)]
 pub struct Csqc;
 
-impl QcDefs for Csqc {
-    type GlobalAddr = GlobalAddr;
-    type FieldAddr = FieldAddr;
-    type BuiltinAddr = BuiltinAddr;
+impl Csqc {
+    /// The CRC of `progs.dat`s compiled against these defs (see [`QcDefs::crc`]).
+    pub const CRC: i32 = 5927;
 
-    const CRC: i32 = 5927;
+    const DEFS: AddrDefs<GlobalAddr, FieldAddr, BuiltinAddr> = AddrDefs::new(Some(Self::CRC));
+}
+
+impl QcDefs for Csqc {
+    fn crc(&self) -> Option<i32> {
+        Self::DEFS.crc()
+    }
+
+    fn global(&self, offset: u16, ty: Type) -> Option<ErasedAddrInfo> {
+        Self::DEFS.global(offset, ty)
+    }
+
+    fn global_by_name(&self, name: &str) -> Option<ErasedAddrInfo> {
+        Self::DEFS.global_by_name(name)
+    }
+
+    fn globals(&self) -> Vec<ErasedAddrInfo> {
+        Self::DEFS.globals()
+    }
+
+    fn field(&self, offset: u16, ty: Type) -> Option<ErasedAddrInfo> {
+        Self::DEFS.field(offset, ty)
+    }
+
+    fn field_by_name(&self, name: &str) -> Option<ErasedAddrInfo> {
+        Self::DEFS.field_by_name(name)
+    }
+
+    fn builtin_name(&self, number: u32) -> Option<&'static str> {
+        Self::DEFS.builtin_name(number)
+    }
+
+    fn builtins(&self) -> Vec<(u32, &'static str)> {
+        Self::DEFS.builtins()
+    }
 }
 
 /// The API level that hosts should pass to `CSQC_Init`.
