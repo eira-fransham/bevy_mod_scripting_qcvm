@@ -28,6 +28,7 @@ use crate::{
     userdata::{ErasedContext, ErasedFunction, QcType},
 };
 
+mod backend;
 mod defs;
 mod entity;
 mod host;
@@ -1361,6 +1362,7 @@ impl Limits {
 pub struct QcVm {
     progs: Progs,
     compat: Compat,
+    engine: backend::Engine,
 }
 
 /// A reference to a function stored in a `QuakeCVm`.
@@ -1438,6 +1440,7 @@ impl QcVm {
     /// [`ErasedContext::dyn_set_global`]: every other global (and every local) is stored in the VM
     /// without asking the host. For a vector global, mark all three of its components.
     pub fn add_host_globals(&mut self, offsets: impl IntoIterator<Item = u16>) {
+        self.engine.invalidate(&self.progs);
         self.progs
             .globals
             .add_host(offsets.into_iter().map(usize::from));
@@ -1476,6 +1479,7 @@ impl QcVm {
     fn from_progs(progs: Progs, options: VmOptions) -> Self {
         Self {
             progs,
+            engine: backend::Engine::new(options.backend),
             compat: Compat {
                 options,
                 ..Default::default()
@@ -1491,6 +1495,7 @@ impl QcVm {
     /// called, the VM is prepared by the first call into QuakeC. If preparing fails, every call
     /// into QuakeC returns the same error.
     pub fn prepare(&self) -> anyhow::Result<()> {
+        self.engine.prepare(&self.progs, &self.compat)?;
         Ok(())
     }
 
@@ -1542,21 +1547,39 @@ impl QcVm {
 
     /// Resets the globals that are stored in the VM to their values from the `progs.dat`.
     pub fn reset_globals(&self) {
-        self.progs.globals.reset();
+        match self.engine.compiled() {
+            Some(jit) => jit.reset_globals(&self.progs),
+            None => self.progs.globals.reset(),
+        }
+    }
+
+    /// The raw value of a global stored in the VM.
+    fn global_scalar(&self, addr: usize) -> anyhow::Result<VmScalar> {
+        match self.engine.compiled() {
+            Some(jit) => jit.global(addr),
+            None => self.progs.globals.get_value(addr),
+        }
+    }
+
+    /// Sets the raw value of a global stored in the VM.
+    fn set_global_scalar(&self, addr: usize, value: VmScalar) -> anyhow::Result<()> {
+        match self.engine.compiled() {
+            Some(jit) => jit.set_global(&self.progs, addr, value),
+            None => self.progs.globals.set_value(addr, value),
+        }
     }
 
     /// The value of a global stored in the VM (i.e. not provided by the host).
     pub fn global(&self, addr: u16) -> anyhow::Result<Value> {
-        let scalar = self.progs.globals.get_value(addr.into())?;
+        let scalar = self.global_scalar(addr.into())?;
         self.scalar_to_value(scalar)
     }
 
     /// The value of a vector global stored in the VM (see [`QcVm::global`]).
     pub fn global_vector(&self, addr: u16) -> anyhow::Result<Vec3> {
         let addr = usize::from(addr);
-        let [x, y, z] = [addr, addr + 1, addr + 2].map(|addr| {
-            Ok::<_, anyhow::Error>(f32::try_from(self.progs.globals.get_value(addr)?)?)
-        });
+        let [x, y, z] = [addr, addr + 1, addr + 2]
+            .map(|addr| Ok::<_, anyhow::Error>(f32::try_from(self.global_scalar(addr)?)?));
 
         Ok(Vec3::new(x?, y?, z?))
     }
@@ -1568,16 +1591,14 @@ impl QcVm {
         match value {
             Value::Vector(vec) => {
                 for (i, component) in vec.to_array().into_iter().enumerate() {
-                    self.progs
-                        .globals
-                        .set_value(addr + i, VmScalar::Float(component))?;
+                    self.set_global_scalar(addr + i, VmScalar::Float(component))?;
                 }
                 Ok(())
             }
             value => {
                 let scalar = VmScalar::try_from(value)
                     .map_err(|_| anyhow::format_err!("Can't store a vector in a scalar global"))?;
-                self.progs.globals.set_value(addr, scalar)
+                self.set_global_scalar(addr, scalar)
             }
         }
     }
@@ -1628,12 +1649,23 @@ impl QcVm {
         T: QcParams,
         C: ErasedContext,
     {
-        let limits = Limits::new(self.compat.options.max_statements);
-        let global_values = self.progs.globals.lock();
-        let scalars = with_pooled_bump(|bump| {
-            self.execution_ctx(context, &limits, &global_values, bump, params)
-                .execute(function)
-        })?;
+        let scalars = match self.engine.prepare(&self.progs, &self.compat)? {
+            Some(jit) => jit.run(
+                &self.progs,
+                &self.compat,
+                context,
+                function.into(),
+                &CallArgs { params },
+            )?,
+            None => {
+                let limits = Limits::new(self.compat.options.max_statements);
+                let global_values = self.progs.globals.lock();
+                with_pooled_bump(|bump| {
+                    self.execution_ctx(context, &limits, &global_values, bump, params)
+                        .execute(function)
+                })?
+            }
+        };
 
         Ok(ReturnValue::new(scalars, &self.progs.string_table))
     }
@@ -1649,13 +1681,24 @@ impl QcVm {
         T: QcParams,
         C: ErasedContext,
     {
-        let num_params = params.count();
-        let limits = Limits::new(self.compat.options.max_statements);
-        let global_values = self.progs.globals.lock();
-        let scalars = with_pooled_bump(|bump| {
-            self.execution_ctx(context, &limits, &global_values, bump, params)
-                .enter_builtin(&ANONYMOUS_FUNCTION_NAME, function, num_params)
-        })?;
+        let scalars = match self.engine.prepare(&self.progs, &self.compat)? {
+            Some(jit) => jit.run_dynamic(
+                &self.progs,
+                &self.compat,
+                context,
+                function,
+                &CallArgs { params },
+            )?,
+            None => {
+                let num_params = params.count();
+                let limits = Limits::new(self.compat.options.max_statements);
+                let global_values = self.progs.globals.lock();
+                with_pooled_bump(|bump| {
+                    self.execution_ctx(context, &limits, &global_values, bump, params)
+                        .enter_builtin(&ANONYMOUS_FUNCTION_NAME, function, num_params)
+                })?
+            }
+        };
         Ok(ReturnValue::new(scalars, &self.progs.string_table))
     }
 }

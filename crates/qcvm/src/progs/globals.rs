@@ -144,7 +144,7 @@ impl GlobalRegistry {
 
     /// The type that the defs declare for the host global at `index`, if any. Host globals added
     /// without a type (with [`GlobalRegistry::add_host`]) have no known type.
-    #[cfg_attr(not(feature = "jit"), expect(dead_code))]
+    #[allow(dead_code, reason = "only used by the JIT backend")]
     pub fn host_type(&self, index: usize) -> Option<Type> {
         self.host_types.get(index).copied().flatten()
     }
