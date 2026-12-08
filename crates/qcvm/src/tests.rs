@@ -1,4 +1,7 @@
 //! Tests for the VM, using hand-assembled programs.
+//!
+//! With the `jit` feature, these run twice: as `tests` with the interpreter, and as `jit_tests`
+//! with the JIT (see [`test_backend`]).
 
 use std::{
     ffi::{CStr, CString},
@@ -25,6 +28,23 @@ use crate::{
 };
 
 use Opcode as O;
+
+/// The backend that these tests run with.
+fn test_backend() -> crate::Backend {
+    if module_path!().ends_with("jit_tests") {
+        crate::Backend::Jit
+    } else {
+        crate::Backend::Interpreter
+    }
+}
+
+/// The options that these tests run with by default.
+fn test_options() -> VmOptions {
+    VmOptions {
+        backend: test_backend(),
+        ..VmOptions::default()
+    }
+}
 
 // Program builder =================================================================================
 
@@ -262,7 +282,9 @@ impl Program {
         self.build_with(VmOptions::default())
     }
 
-    fn build_with(mut self, options: VmOptions) -> QcVm {
+    /// Builds the program with `options`, using the backend under test.
+    fn build_with(mut self, mut options: VmOptions) -> QcVm {
+        options.backend = test_backend();
         // Make sure that the locals (and the arguments of functions without locals, which come
         // after them) are inside the globals lump.
         let end = self.next_local + 3 * MAX_ARGS as u16;
@@ -295,9 +317,7 @@ fn read_vector(vm: &QcVm, addr: u16) -> [f32; 3] {
 }
 
 fn set_entity(vm: &QcVm, addr: u16, id: u64) {
-    vm.progs
-        .globals
-        .set_value(addr.into(), VmScalar::Entity(NonZero::new(id)))
+    vm.set_global_scalar(addr.into(), VmScalar::Entity(NonZero::new(id)))
         .unwrap();
 }
 
@@ -1092,6 +1112,42 @@ fn function_identity_survives_the_host() {
     assert_eq!(read_float(&vm, eq), 1.);
 }
 
+/// Functions provided by the host compare equal to themselves, and only to themselves.
+#[test]
+fn extern_function_equality() {
+    let mut p = Program::new();
+    let [f1, f2, f3] =
+        ["f1", "f2", "f3"].map(|name| p.global(name, VmScalarType::Function, &[[0; 4]]));
+    let outs = (0..4)
+        .map(|i| p.float(&format!("out{i}"), -1.))
+        .collect::<Vec<_>>();
+    let main = p.function("main", &[], 0, |_| {
+        vec![
+            stmt(O::EqFnc, f1, f2, outs[0]),
+            stmt(O::NeFnc, f1, f2, outs[1]),
+            stmt(O::EqFnc, f1, f3, outs[2]),
+            stmt(O::NeFnc, f1, f3, outs[3]),
+            stmt(O::Done, 0, 0, 0),
+        ]
+    });
+    let vm = p.build();
+
+    let a: Arc<dyn crate::userdata::ErasedFunction> = builtin(&[], |_, _| Value::Void);
+    let b: Arc<dyn crate::userdata::ErasedFunction> = builtin(&[], |_, _| Value::Void);
+    assert_eq!(Value::from(a.clone()), Value::from(a.clone()));
+    assert_ne!(Value::from(a.clone()), Value::from(b.clone()));
+
+    vm.set_global(f1, a.clone().into()).unwrap();
+    vm.set_global(f2, a.into()).unwrap();
+    vm.set_global(f3, b.into()).unwrap();
+    run(&vm, &mut TestContext::default(), main).unwrap();
+
+    let expected = [1., 0., 0., 1.];
+    for (i, expected) in expected.into_iter().enumerate() {
+        assert_eq!(read_float(&vm, outs[i]), expected, "out{i}");
+    }
+}
+
 #[test]
 fn null_function() {
     let mut p = Program::new();
@@ -1519,6 +1575,11 @@ fn nested_calls() {
 
 #[test]
 fn runaway_loop() {
+    // The JIT doesn't limit the number of statements run.
+    if test_backend() == crate::Backend::Jit {
+        return;
+    }
+
     let p = Program::new();
     let (_, result) = run_main(
         p,
@@ -1534,6 +1595,11 @@ fn runaway_loop() {
 /// loop.
 #[test]
 fn max_statements_option() {
+    // The JIT doesn't limit the number of statements run.
+    if test_backend() == crate::Backend::Jit {
+        return;
+    }
+
     let run_with_limit = |max_statements: u32| {
         let mut p = Program::new();
         let main = p.function("main", &[], 0, |_| {
@@ -1549,7 +1615,10 @@ fn max_statements_option() {
     };
 
     let error = format!("{:#}", run_with_limit(10).unwrap_err());
-    assert!(error.contains("runaway loop error: more than 10 statements"), "{error}");
+    assert!(
+        error.contains("runaway loop error: more than 10 statements"),
+        "{error}"
+    );
     run_with_limit(100).unwrap();
 }
 
@@ -1653,7 +1722,7 @@ fn real_progs_vm() -> Option<QcVm> {
         return None;
     };
     let bytes = std::fs::read(path).unwrap();
-    Some(QcVm::load(std::io::Cursor::new(bytes), &TEST_DEFS).unwrap())
+    Some(QcVm::load_with_options(std::io::Cursor::new(bytes), &TEST_DEFS, test_options()).unwrap())
 }
 
 /// Loads a real `progs.dat` (see [`real_progs_vm`]) and runs `main`.
@@ -2386,4 +2455,103 @@ fn jit_backend_requires_the_feature() {
     .unwrap_err();
 
     assert!(err.to_string().contains("`jit` feature"), "{err:#}");
+}
+
+/// Runs `main` with `body`, which must fail, and returns the error.
+fn main_error(body: impl FnOnce(&mut Program) -> Vec<Statement>) -> String {
+    let mut p = Program::new();
+    let body = body(&mut p);
+    let (_, result) = run_main(p, body, &mut TestContext::default());
+    format!("{:#}", result.expect_err("malformed progs should fail"))
+}
+
+/// A named test case: the expected error, and a function that builds the body of `main`.
+type MalformedCase = (
+    &'static str,
+    &'static str,
+    fn(&mut Program) -> Vec<Statement>,
+);
+
+/// Malformed statements are errors (never crashes) under every backend.
+#[test]
+fn malformed_statements() {
+    let cases: [MalformedCase; _] = [
+        (
+            "negative operand",
+            "number too small to fit in target type",
+            |p| {
+                let x = p.float("x", 1.);
+                vec![stmt(O::AddF, 0xffff, x, x), stmt(O::Done, 0, 0, 0)]
+            },
+        ),
+        (
+            "operand past the end",
+            "Global 30000 is out of range",
+            |p| {
+                let x = p.float("x", 1.);
+                vec![stmt(O::AddF, 30000, x, x), stmt(O::Done, 0, 0, 0)]
+            },
+        ),
+        ("store past the end", "Global 30000 is out of range", |p| {
+            let x = p.float("x", 1.);
+            vec![stmt(O::AddF, x, x, 30000), stmt(O::Done, 0, 0, 0)]
+        }),
+        (
+            "jump past the end",
+            "Out-of-bounds instruction access",
+            |_| vec![jump(O::Goto, 0, 1000), stmt(O::Done, 0, 0, 0)],
+        ),
+        (
+            "jump before the start",
+            "Out-of-bounds instruction access",
+            |_| vec![jump(O::Goto, 0, -1000), stmt(O::Done, 0, 0, 0)],
+        ),
+        (
+            "conditional jump past the end",
+            "Out-of-bounds instruction access",
+            |p| {
+                let x = p.float("x", 1.);
+                vec![jump(O::If, x, 1000), stmt(O::Done, 0, 0, 0)]
+            },
+        ),
+        (
+            "falling off the end",
+            "Out-of-bounds instruction access",
+            |p| {
+                let x = p.float("x", 1.);
+                vec![stmt(O::AddF, x, x, x)]
+            },
+        ),
+        (
+            "zero offset goto",
+            "Tried to jump with an offset of 0",
+            |_| vec![jump(O::Goto, 0, 0), stmt(O::Done, 0, 0, 0)],
+        ),
+        ("zero offset if", "Tried to jump with an offset of 0", |p| {
+            let x = p.float("x", 1.);
+            vec![jump(O::If, x, 0), stmt(O::Done, 0, 0, 0)]
+        }),
+        ("bad function index", "NULL function (1000)", |p| {
+            let f = p.function_ptr(1000);
+            vec![stmt(O::Call0, f, 0, 0), stmt(O::Done, 0, 0, 0)]
+        }),
+        ("negative function index", "NULL function (-5)", |p| {
+            let f = p.function_ptr(-5);
+            vec![stmt(O::Call0, f, 0, 0), stmt(O::Done, 0, 0, 0)]
+        }),
+        ("nonzero arg3 to store_v", "Nonzero arg3 to STORE_V", |p| {
+            let v = p.vector("v", [1., 2., 3.]);
+            vec![stmt(O::StoreV, v, v, 1), stmt(O::Done, 0, 0, 0)]
+        }),
+        ("float operand of the wrong type", "ScalarCastError", |p| {
+            let s = p.string("s", "hello");
+            vec![stmt(O::AddF, s, s, s), stmt(O::Done, 0, 0, 0)]
+        }),
+    ];
+
+    for (name, expected, body) in cases {
+        let error = main_error(body);
+        assert!(error.contains(expected), "{name}: {error}");
+        assert!(error.contains("in main"), "{name}: {error}");
+    }
 }

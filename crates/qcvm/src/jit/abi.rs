@@ -28,6 +28,9 @@ impl Slot {
 }
 
 /// The kinds of [`Slot`]. Each documents what its [`Slot::bits`] holds.
+///
+/// The two representations of strings (and of functions) have adjacent tags, so that generated
+/// code can check for either with one comparison.
 pub(crate) mod tag {
     /// `VmScalar::Void`. The payload is zero.
     pub const VOID: u32 = 0;
@@ -39,12 +42,12 @@ pub(crate) mod tag {
     pub const STRING_TEMP: u32 = 3;
     /// `VmScalar::Entity`: the entity handle, or zero for `None`.
     pub const ENTITY: u32 = 4;
-    /// `VmScalar::Function(VmFunctionRef::Ptr)`: the function index, as an `i32`.
-    pub const FUNC_INDEX: u32 = 5;
-    /// `VmScalar::Function(VmFunctionRef::Extern)`: an index into the extern function table.
-    pub const FUNC_EXTERN: u32 = 6;
     /// `VmScalar::Field`: the field offset, as an `i32`.
-    pub const FIELD: u32 = 7;
+    pub const FIELD: u32 = 5;
+    /// `VmScalar::Function(VmFunctionRef::Ptr)`: the function index, as an `i32`.
+    pub const FUNC_INDEX: u32 = 6;
+    /// `VmScalar::Function(VmFunctionRef::Extern)`: an index into the extern function table.
+    pub const FUNC_EXTERN: u32 = 7;
     /// `VmScalar::Global`: the global's address, as an `i32`.
     pub const GLOBAL_PTR: u32 = 8;
     /// `VmScalar::EntityField`: the entity handle (or zero), with the field offset in

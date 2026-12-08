@@ -6,8 +6,8 @@ use std::{hint::black_box, num::NonZeroU64, sync::Arc};
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use qcvm::{
-    BuiltinDef, BuiltinListDefs, EntityRef, EntityTypeDef, MAX_ARGS, QcString, QcVm, Type, Value,
-    VmOptions,
+    Backend, BuiltinDef, BuiltinListDefs, EntityRef, EntityTypeDef, MAX_ARGS, QcString, QcVm, Type,
+    Value, VmOptions,
     arrayvec::ArrayVec,
     userdata::{AddrError, ErasedContext, ErasedFunction, FnCall, QcType},
 };
@@ -173,57 +173,72 @@ impl ErasedContext for Host {
     }
 }
 
-fn load() -> QcVm {
+fn load(backend: Backend) -> QcVm {
     // Defs that know nothing (and accept any CRC), so that every global is either the VM's or the
     // host's (see [`Host`]).
     QcVm::load_with_options(
         std::io::Cursor::new(PROGS),
         &BuiltinListDefs(&[]),
-        VmOptions::default(),
+        VmOptions {
+            backend,
+            ..VmOptions::default()
+        },
     )
     .unwrap()
 }
 
+/// The backends to benchmark: the JIT too, if it's enabled.
+fn backends() -> Vec<(&'static str, Backend)> {
+    let mut backends = vec![("interpreter", Backend::Interpreter)];
+    if cfg!(feature = "jit") {
+        backends.push(("jit", Backend::Jit));
+    }
+    backends
+}
+
 fn benches(c: &mut Criterion) {
-    let mut vm = load();
-    let host = Host::new(&vm);
-    vm.add_host_globals([host.self_addr, host.time_addr]);
-    let vm = vm;
-    let mut host = host;
+    for (name, backend) in backends() {
+        let mut vm = load(backend);
+        let host = Host::new(&vm);
+        vm.add_host_globals([host.self_addr, host.time_addr]);
+        vm.prepare().unwrap();
+        let vm = vm;
+        let mut host = host;
 
-    let think = QcString::from_str("bench_think");
-    c.bench_function("think", |b| {
-        b.iter(|| {
-            vm.run(&mut host, think.clone(), ())
-                .unwrap()
-                .get::<()>()
-                .unwrap()
-        })
-    });
+        let think = QcString::from_str("bench_think");
+        c.bench_function(&format!("{name}/think"), |b| {
+            b.iter(|| {
+                vm.run(&mut host, think.clone(), ())
+                    .unwrap()
+                    .get::<()>()
+                    .unwrap()
+            })
+        });
 
-    let fib = QcString::from_str("fib");
-    c.bench_function("fib(15)", |b| {
-        b.iter(|| {
-            vm.run(&mut host, fib.clone(), (black_box(15.),))
-                .unwrap()
-                .float()
-                .unwrap()
-        })
-    });
+        let fib = QcString::from_str("fib");
+        c.bench_function(&format!("{name}/fib(15)"), |b| {
+            b.iter(|| {
+                vm.run(&mut host, fib.clone(), (black_box(15.),))
+                    .unwrap()
+                    .float()
+                    .unwrap()
+            })
+        });
 
-    // Seismon runs ~72 callbacks a frame, so per-run overhead matters.
-    let tiny = vm
-        .functions()
-        .get_by_name(&QcString::from_str("tiny"))
-        .unwrap()
-        .index;
-    c.bench_function("72 tiny runs", |b| {
-        b.iter(|| {
-            for _ in 0..72 {
-                black_box(vm.run(&mut host, tiny, ()).unwrap().float().unwrap());
-            }
-        })
-    });
+        // Seismon runs ~72 callbacks a frame, so per-run overhead matters.
+        let tiny = vm
+            .functions()
+            .get_by_name(&QcString::from_str("tiny"))
+            .unwrap()
+            .index;
+        c.bench_function(&format!("{name}/72 tiny runs"), |b| {
+            b.iter(|| {
+                for _ in 0..72 {
+                    black_box(vm.run(&mut host, tiny, ()).unwrap().float().unwrap());
+                }
+            })
+        });
+    }
 }
 
 criterion_group!(vm_benches, benches);

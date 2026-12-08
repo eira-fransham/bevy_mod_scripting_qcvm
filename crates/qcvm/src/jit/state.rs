@@ -33,16 +33,32 @@ pub(crate) struct Inner {
     temp_strings: RefCell<Vec<QcString>>,
     /// The values of [`tag::FUNC_EXTERN`] slots.
     extern_functions: RefCell<Vec<Arc<dyn ErasedFunction>>>,
+    /// The number of calls into QuakeC in progress (they can nest, see [`Inner::enter`]).
+    active_runs: Cell<usize>,
+    /// How large the tables may grow before they are garbage collected.
+    gc_threshold: Cell<usize>,
+}
+
+/// The minimum size of the tables before they are garbage collected.
+const MIN_GC_THRESHOLD: usize = 1024;
+
+/// A call into QuakeC in progress, see [`Inner::enter`].
+pub(crate) struct Run<'a>(&'a Inner);
+
+impl Drop for Run<'_> {
+    fn drop(&mut self) {
+        let active = self.0.active_runs.get() - 1;
+        self.0.active_runs.set(active);
+        if active == 0 {
+            self.0.maybe_collect_garbage();
+        }
+    }
 }
 
 impl JitState {
     /// Creates the state with the current values of `progs`' globals.
     pub(crate) fn new(progs: &Progs) -> anyhow::Result<Self> {
-        let inner = Inner {
-            globals: Box::default(),
-            temp_strings: RefCell::default(),
-            extern_functions: RefCell::default(),
-        };
+        let inner = Inner::default();
 
         let globals = (0..progs.globals.len())
             .map(|i| Ok(Cell::new(inner.to_slot(progs.globals.get_value(i)?)?)))
@@ -59,7 +75,65 @@ impl JitState {
     }
 }
 
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            globals: Box::default(),
+            temp_strings: RefCell::default(),
+            extern_functions: RefCell::default(),
+            active_runs: Cell::new(0),
+            gc_threshold: Cell::new(MIN_GC_THRESHOLD),
+        }
+    }
+}
+
 impl Inner {
+    /// Starts a call into QuakeC. Until it ends (and no other calls are in progress), slots may
+    /// be held outside of the globals, so the tables can't be garbage collected.
+    pub(crate) fn enter(&self) -> Run<'_> {
+        self.active_runs.set(self.active_runs.get() + 1);
+        Run(self)
+    }
+
+    /// Removes the temporary strings and extern functions that no global refers to, if the
+    /// tables have grown enough since the last time. This must only be called when no call into
+    /// QuakeC is in progress, when the globals are the only slots.
+    fn maybe_collect_garbage(&self) {
+        let size = self.temp_strings.borrow().len() + self.extern_functions.borrow().len();
+        if size < self.gc_threshold.get() {
+            return;
+        }
+
+        let mut temps = self.temp_strings.borrow_mut();
+        let mut functions = self.extern_functions.borrow_mut();
+        let mut live_temps = Vec::new();
+        let mut live_functions = Vec::new();
+        let mut moved = hashbrown::HashMap::<(u32, u64), u64>::new();
+
+        for cell in &self.globals {
+            let mut slot = cell.get();
+            let live = match slot.tag {
+                tag::STRING_TEMP => &mut live_temps,
+                tag::FUNC_EXTERN => &mut live_functions,
+                _ => continue,
+            };
+            slot.bits = *moved.entry((slot.tag, slot.bits)).or_insert_with(|| {
+                live.push(slot.bits as usize);
+                (live.len() - 1) as u64
+            });
+            cell.set(slot);
+        }
+
+        *temps = live_temps.into_iter().map(|i| temps[i].clone()).collect();
+        *functions = live_functions
+            .into_iter()
+            .map(|i| functions[i].clone())
+            .collect();
+
+        let size = temps.len() + functions.len();
+        self.gc_threshold.set((2 * size).max(MIN_GC_THRESHOLD));
+    }
+
     /// The global slots, for generated code to access by offset.
     pub(crate) fn globals(&self) -> &[Cell<Slot>] {
         &self.globals
@@ -70,6 +144,7 @@ impl Inner {
     }
 
     pub(crate) fn set_global(&self, index: usize, value: VmScalar) -> anyhow::Result<()> {
+        let _run = self.enter();
         let slot = self.to_slot(value)?;
         self.global_cell(index)?.set(slot);
         Ok(())
@@ -190,14 +265,56 @@ mod tests {
         }
     }
 
+    /// Temporary strings and extern functions that no global refers to are freed once no call into
+    /// QuakeC is in progress, and the ones that are referred to keep their values.
+    #[test]
+    fn garbage_collection() {
+        let inner = Inner {
+            globals: vec![Cell::new(Slot::VOID); 3].into(),
+            ..Inner::default()
+        };
+        let temp = |s: &str| VmScalar::String(StringRef::Temp(QcString::from_str(s)));
+        let function: Arc<dyn ErasedFunction> = Arc::new(Extern);
+
+        inner.set_global(2, temp("kept")).unwrap();
+        inner
+            .set_global(
+                1,
+                VmScalar::Function(VmFunctionRef::Extern(function.clone())),
+            )
+            .unwrap();
+
+        // Slots may be held outside of the globals while a call is in progress.
+        let run = inner.enter();
+        for i in 0..2 * MIN_GC_THRESHOLD {
+            inner.set_global(0, temp(&i.to_string())).unwrap();
+        }
+        assert!(inner.temp_strings.borrow().len() > 2 * MIN_GC_THRESHOLD);
+        drop(run);
+
+        assert_eq!(inner.temp_strings.borrow().len(), 2);
+        assert_eq!(inner.extern_functions.borrow().len(), 1);
+        assert_eq!(
+            inner.global(0).unwrap(),
+            temp(&(2 * MIN_GC_THRESHOLD - 1).to_string())
+        );
+        assert_eq!(inner.global(2).unwrap(), temp("kept"));
+        assert_eq!(
+            inner.global(1).unwrap(),
+            VmScalar::Function(VmFunctionRef::Extern(function))
+        );
+
+        // Setting globals outside of a call collects garbage too.
+        for i in 0..2 * MIN_GC_THRESHOLD {
+            inner.set_global(0, temp(&i.to_string())).unwrap();
+        }
+        assert!(inner.temp_strings.borrow().len() <= MIN_GC_THRESHOLD);
+    }
+
     /// Every kind of value survives a round trip through a [`Slot`].
     #[test]
     fn slot_round_trip() {
-        let inner = Inner {
-            globals: Box::default(),
-            temp_strings: RefCell::default(),
-            extern_functions: RefCell::default(),
-        };
+        let inner = Inner::default();
         let entity = NonZeroU64::new(u64::MAX - 1);
         let values = [
             VmScalar::Void,
@@ -224,11 +341,6 @@ mod tests {
             // `NaN != NaN`, so compare floats by their bits.
             match (&value, &back) {
                 (VmScalar::Float(a), VmScalar::Float(b)) => assert_eq!(a.to_bits(), b.to_bits()),
-                // `VmFunctionRef`'s `PartialEq` never finds extern functions equal.
-                (
-                    VmScalar::Function(VmFunctionRef::Extern(a)),
-                    VmScalar::Function(VmFunctionRef::Extern(b)),
-                ) => assert!(Arc::ptr_eq(a, b)),
                 _ => assert_eq!(value, back),
             }
         }

@@ -57,10 +57,19 @@ pub(crate) fn resolve(
     frame: &Range<usize>,
     globals: &GlobalRegistry,
 ) -> Loc {
-    let Ok(addr) = usize::try_from(addr) else {
-        return Loc::Negative;
-    };
+    match usize::try_from(addr) {
+        Ok(addr) => resolve_index(addr, access, frame, globals),
+        Err(_) => Loc::Negative,
+    }
+}
 
+/// Where the address `addr` is, see [`resolve`].
+pub(crate) fn resolve_index(
+    addr: usize,
+    access: Access,
+    frame: &Range<usize>,
+    globals: &GlobalRegistry,
+) -> Loc {
     let mem = resolve_mem(addr, access, frame, globals.len());
     if globals.is_host(addr) {
         Loc::Host {

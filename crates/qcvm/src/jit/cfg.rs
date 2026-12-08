@@ -135,11 +135,6 @@ impl Cfg {
         let ends = self.starts.iter().skip(1).copied().chain([self.len]);
         self.starts.iter().zip(ends).map(|(&start, end)| start..end)
     }
-
-    /// The index of the block starting at statement `pc`, if one does.
-    pub(crate) fn block_at(&self, pc: usize) -> Option<usize> {
-        self.starts.binary_search(&pc).ok()
-    }
 }
 
 #[cfg(test)]
@@ -184,8 +179,6 @@ mod tests {
             cfg.blocks().collect::<Vec<_>>(),
             [0..2, 2..3, 3..4, 4..5, 5..7]
         );
-        assert_eq!(cfg.block_at(4), Some(3));
-        assert_eq!(cfg.block_at(6), None);
 
         // An `IF` with offset 0 only fails when it is taken, and its fallthrough leaves the
         // function.

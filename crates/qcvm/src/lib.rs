@@ -44,6 +44,14 @@ pub use qcstring::QcString;
 
 #[cfg(test)]
 mod tests;
+// The same tests, run with the JIT.
+#[cfg(all(test, feature = "jit"))]
+#[path = "tests.rs"]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "the same tests, run with the JIT backend"
+)]
+mod jit_tests;
 
 pub use arrayvec;
 pub use strum;
@@ -2094,19 +2102,15 @@ impl AsErasedContext for dyn ErasedContext {
     }
 }
 
-impl<Ctx, Alloc, Caller> ExecutionCtx<'_, Ctx, Alloc, Caller>
-where
-    Ctx: ?Sized,
-{
+impl Compat {
     /// Checks the number of arguments that a QuakeC function was called with, see
     /// [`VmOptions::missing_arguments`].
     fn check_num_args(
         &self,
-        function: QcFunctionRef<'_>,
+        function: &FunctionDef,
         num_args: usize,
         site: CallSite,
     ) -> anyhow::Result<()> {
-        let function = function.def;
         let takes = function.args.len();
 
         match num_args.cmp(&takes) {
@@ -2117,12 +2121,12 @@ where
             }
             std::cmp::Ordering::Less => {
                 let name = &function.name;
-                match self.compat.options.missing_arguments {
+                match self.options.missing_arguments {
                     MissingArguments::Error => {
                         anyhow::bail!("{name} called with {num_args} args, but it takes {takes}")
                     }
                     MissingArguments::Stale => {
-                        if self.compat.warned_missing_arguments.lock().insert(site) {
+                        if self.warned_missing_arguments.lock().insert(site) {
                             tracing::warn!(
                                 "{name} called with {num_args} args, but it takes {takes}: using the \
                              values left in the parameter slots ({site:?})"
@@ -2134,6 +2138,21 @@ where
         }
 
         Ok(())
+    }
+}
+
+impl<Ctx, Alloc, Caller> ExecutionCtx<'_, Ctx, Alloc, Caller>
+where
+    Ctx: ?Sized,
+{
+    /// See [`Compat::check_num_args`].
+    fn check_num_args(
+        &self,
+        function: QcFunctionRef<'_>,
+        num_args: usize,
+        site: CallSite,
+    ) -> anyhow::Result<()> {
+        self.compat.check_num_args(function.def, num_args, site)
     }
 }
 

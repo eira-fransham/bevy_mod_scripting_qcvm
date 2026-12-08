@@ -4,19 +4,26 @@
 //! - [`state`]: the JIT's global memory, and the tables its values index into.
 //! - [`cfg`]: splitting functions into basic blocks.
 //! - [`resolve`]: where each operand is stored, following the interpreter's lookup rules.
-
-// The JIT is built up incrementally, and the foundations are used before codegen is.
-#![allow(dead_code, reason = "parts of the JIT that codegen doesn't use yet")]
+//! - [`codegen`]: lowering functions to Cranelift IR.
+//! - [`runtime`]: calls between functions, and the helpers that generated code calls.
+//!
+//! Every QuakeC function is compiled up front, and calls between them go through
+//! [`runtime::rt_call`], which checks the call like the interpreter does.
 
 mod abi;
 mod cfg;
+mod codegen;
 mod resolve;
+mod runtime;
 mod state;
 
-use std::fmt;
+use std::{cell::Cell, fmt};
 
+use anyhow::Context as _;
 use cranelift_codegen::settings::{self, Configurable as _};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{Linkage, Module as _};
 
 use crate::{
     Compat, FunctionRef, QcMemory,
@@ -28,8 +35,10 @@ use crate::{
 /// A `progs.dat` compiled to native code, along with the globals that the code runs against.
 pub(crate) struct JitProgram {
     /// Kept alive (and never changed) for as long as the generated code may run.
-    code: CodeMemory,
+    _code: CodeMemory,
     state: state::JitState,
+    /// Every function, by index.
+    functions: Box<[runtime::CompiledFn]>,
 }
 
 impl fmt::Debug for JitProgram {
@@ -44,14 +53,81 @@ impl JitProgram {
     /// Compiles `progs`. The globals start with their current values in `progs`.
     pub(crate) fn compile(progs: &Progs, compat: &Compat) -> anyhow::Result<Box<Self>> {
         let _ = compat;
+        if size_of::<usize>() != 8 {
+            anyhow::bail!("The JIT backend only supports 64-bit machines");
+        }
+
         let mut module = new_module()?;
         let state = state::JitState::new(progs)?;
+        let inner = state.lock();
+        // The globals are never reallocated, so generated code can use their address directly.
+        let globals = inner.globals().as_ptr().cast::<abi::Slot>();
+
+        let call_conv = module.isa().default_call_conv();
+        let sig = codegen::signature(call_conv);
+        let mut ctx = module.make_context();
+        let mut builder_ctx = FunctionBuilderContext::new();
+        let mut ids = Vec::new();
+
+        for def in progs.functions.iter() {
+            let Some(function) = def.as_qc() else {
+                ids.push(None);
+                continue;
+            };
+
+            let id = module.declare_function(&format!("qc{}", def.index), Linkage::Local, &sig)?;
+            ctx.func.signature = sig.clone();
+            let builder = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
+            codegen::FunctionCompiler::compile(
+                builder,
+                call_conv,
+                progs,
+                function,
+                globals,
+                module.target_config(),
+            );
+            module
+                .define_function(id, &mut ctx)
+                .with_context(|| format!("Failed to compile {}", def.name))?;
+            module.clear_context(&mut ctx);
+            ids.push(Some(id));
+        }
 
         module.finalize_definitions()?;
 
+        let functions = progs
+            .functions
+            .iter()
+            .zip(ids)
+            .map(|(def, id)| {
+                let code = id.map(|id| {
+                    let code = module.get_finalized_function(id);
+                    // SAFETY: the function was compiled with `codegen::signature`, which matches
+                    // `NativeFn`.
+                    unsafe { std::mem::transmute::<*const u8, runtime::NativeFn>(code) }
+                });
+                let frame = def.as_qc().map(|f| f.frame_range()).unwrap_or_default();
+                let mut initial_frame = progs
+                    .globals
+                    .maximal_initial_range(frame.clone())
+                    .iter()
+                    .map(|value| inner.to_slot(value.clone()))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                initial_frame.resize(frame.len(), abi::Slot::VOID);
+
+                Ok(runtime::CompiledFn {
+                    code,
+                    frame,
+                    initial_frame: initial_frame.into(),
+                })
+            })
+            .collect::<anyhow::Result<_>>()?;
+
+        drop(inner);
         Ok(Box::new(Self {
-            code: CodeMemory(Some(module)),
+            _code: CodeMemory(Some(module)),
             state,
+            functions,
         }))
     }
 
@@ -63,8 +139,10 @@ impl JitProgram {
         function: FunctionRef,
         args: &dyn QcMemory<Scalar = Option<VmScalar>>,
     ) -> anyhow::Result<[VmScalar; 3]> {
-        let _ = (progs, compat, context, function, args);
-        anyhow::bail!("The JIT backend can't run QuakeC functions yet")
+        let state = self.state.lock();
+        let _run = state.enter();
+        let depth = Cell::new(0);
+        runtime::JitCtx::new(self, progs, compat, &state, context, &depth).run(function, args)
     }
 
     pub(crate) fn run_dynamic(
@@ -75,8 +153,11 @@ impl JitProgram {
         function: &dyn ErasedFunction,
         args: &dyn QcMemory<Scalar = Option<VmScalar>>,
     ) -> anyhow::Result<[VmScalar; 3]> {
-        let _ = (progs, compat, context, function, args);
-        anyhow::bail!("The JIT backend can't run dynamic functions yet")
+        let state = self.state.lock();
+        let _run = state.enter();
+        let depth = Cell::new(0);
+        runtime::JitCtx::new(self, progs, compat, &state, context, &depth)
+            .run_dynamic(function, args)
     }
 
     /// The value of a global stored in the VM.

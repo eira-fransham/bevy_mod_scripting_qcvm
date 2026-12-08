@@ -8,12 +8,13 @@ use std::{fmt, num::NonZeroIsize};
 use tracing::debug;
 
 use crate::{
-    ANONYMOUS_FUNCTION_NAME, ArgAddr, CallSite, ExecutionCtx, OpResult, QcMemory, QcString,
-    RawArgs, ScopedAlloc, Type, function_args,
+    ANONYMOUS_FUNCTION_NAME, ArgAddr, CallSite, EntityTypeDef, ExecutionCtx, OpResult, QcMemory,
+    QcString, RawArgs, ScopedAlloc, Type, Value, function_args,
     progs::{
-        EntityField, EntityRef, FieldPtr, StringRef, VmFunctionRef, VmScalar, VmValue,
+        EntityField, EntityRef, FieldPtr, StringRef, StringTable, VmFunctionRef, VmScalar, VmValue,
         functions::{MAX_ARGS, Statement},
     },
+    scalar_to_value,
     userdata::{AddrError, ErasedContext, ErasedFunction},
 };
 
@@ -26,6 +27,167 @@ fn entity_addr_error(error: AddrError<anyhow::Error>, field: i32) -> anyhow::Err
     match error {
         AddrError::OutOfRange => anyhow::format_err!("No entity field at offset {field}"),
         AddrError::Other { error } => error,
+    }
+}
+
+/// Reads VM memory the way that statements do, for code shared between backends.
+pub(crate) trait VmMemory {
+    /// The scalar at `index`, which may be a global provided by the host.
+    fn read_scalar(&self, index: usize) -> anyhow::Result<VmScalar>;
+
+    /// The vector at `index`. If the host provides a vector global there, it is read as a whole,
+    /// otherwise each component is read separately.
+    fn read_vec3(&self, index: usize) -> anyhow::Result<Vec3>;
+}
+
+/// Reads the value at `addr` as type `ty`. A null of any type (e.g. fteqcc's `__NULL__`, a float
+/// `0`) reads as the null of `ty`; any other type mismatch is an error.
+pub(crate) fn get_typed<M>(memory: &M, addr: usize, ty: Type) -> anyhow::Result<VmValue>
+where
+    M: ?Sized + VmMemory,
+{
+    let scalar = || memory.read_scalar(addr);
+    Ok(match ty {
+        Type::Vector => memory.read_vec3(addr)?.into(),
+        Type::AnyScalar => VmValue::Scalar(scalar()?),
+        Type::Entity => EntityRef::try_from(scalar()?)?.into(),
+        Type::Function => VmFunctionRef::try_from(scalar()?)?.into(),
+        Type::Float => f32::try_from(scalar()?)?.into(),
+        Type::String => StringRef::try_from(scalar()?)?.into(),
+        Type::Field => FieldPtr::try_from(scalar()?)?.into(),
+        Type::Void => Default::default(),
+    })
+}
+
+/// Reads the parameters of a call to a builtin taking `sig`, with `num_args` arguments.
+pub(crate) fn builtin_params<M>(
+    memory: &M,
+    name: &QcString,
+    sig: &[Type],
+    num_args: usize,
+) -> anyhow::Result<ArrayVec<[VmScalar; 3], MAX_ARGS>>
+where
+    M: ?Sized + VmMemory,
+{
+    if sig.len() != num_args {
+        // This is expected for variadic builtins like `sprint`.
+        debug!(
+            "Builtin {} called with {num_args} args, but it takes {}",
+            name,
+            sig.len(),
+        );
+    }
+
+    function_args()
+        .take(num_args)
+        .zip(sig.iter().copied())
+        .map(|(ArgAddr { addr, .. }, ty)| {
+            let mut scalars = <[VmScalar; 3]>::from(get_typed(memory, addr.into(), ty)?);
+            // The type of an untyped argument isn't known, so keep all of its scalars in case
+            // it's a vector (see `FnCall::vector_arg`).
+            if ty == Type::AnyScalar {
+                for (i, scalar) in scalars.iter_mut().enumerate().skip(1) {
+                    *scalar = memory
+                        .read_scalar(usize::from(addr) + i)
+                        .unwrap_or_default();
+                }
+            }
+            Ok(scalars)
+        })
+        .collect()
+}
+
+/// Whether two strings have the same contents, for `EQ_S` and `NE_S`.
+///
+/// Quake compares strings with `strcmp`, and string 0 (the null string) is `""`, so unlike
+/// [`QcString`]'s own equality the null string equals the empty string here. QuakeC relies on
+/// this: e.g. `if (self.targetname != "")` is how Arcane Dimensions checks whether a map set
+/// `targetname`.
+pub(crate) fn string_content_eq(
+    strings: &StringTable,
+    a: &StringRef,
+    b: &StringRef,
+) -> anyhow::Result<bool> {
+    if let (StringRef::Id(a), StringRef::Id(b)) = (a, b)
+        && a == b
+    {
+        return Ok(true);
+    }
+
+    let a = strings.bytes(a)?.unwrap_or_default();
+    let b = strings.bytes(b)?.unwrap_or_default();
+    Ok(a == b)
+}
+
+/// Whether a string is false for `NOT_S`. Like Quake (`!a->string || !*PR_GetString(a->string)`),
+/// the empty string is false too.
+pub(crate) fn string_is_false(strings: &StringTable, s: &StringRef) -> anyhow::Result<bool> {
+    Ok(strings.bytes(s)?.is_none_or(<[u8]>::is_empty))
+}
+
+/// Loads the scalar field `field` of `entity`, for `LOAD_*`.
+pub(crate) fn load_field_scalar(
+    context: &dyn ErasedContext,
+    entity_def: &EntityTypeDef,
+    entity: EntityRef,
+    field: i32,
+) -> anyhow::Result<VmScalar> {
+    let value = context
+        .dyn_entity_get(entity, field.try_into()?, Type::AnyScalar, entity_def)
+        .map_err(|e| entity_addr_error(e, field))?;
+
+    VmScalar::try_from(value)
+        .map_err(|_| anyhow::format_err!("Field {} is a vector, but was loaded as a scalar", field))
+}
+
+/// Loads the vector field `field` of `entity`, for `LOAD_V`.
+pub(crate) fn load_field_vector(
+    context: &dyn ErasedContext,
+    entity_def: &EntityTypeDef,
+    entity: EntityRef,
+    field: i32,
+) -> anyhow::Result<Vec3> {
+    context
+        .dyn_entity_get(entity, field.try_into()?, Type::Vector, entity_def)
+        .map_err(|e| entity_addr_error(e, field))?
+        .try_into()
+}
+
+/// Stores `value` in an entity field, for `STOREP_*`.
+pub(crate) fn store_field(
+    context: &mut dyn ErasedContext,
+    entity_def: &EntityTypeDef,
+    EntityField { entity, field }: EntityField,
+    value: Value,
+) -> anyhow::Result<()> {
+    context
+        .dyn_entity_set(entity, field.0.try_into()?, value, entity_def)
+        .map_err(|e| entity_addr_error(e, field.0))
+}
+
+/// Runs `OP_STATE`.
+pub(crate) fn state(
+    context: &mut dyn ErasedContext,
+    strings: &StringTable,
+    frame: f32,
+    think: VmFunctionRef,
+) -> anyhow::Result<()> {
+    let think = scalar_to_value(VmScalar::Function(think), strings)?;
+    context.dyn_state(frame, think)
+}
+
+impl<Alloc, Caller> VmMemory for ExecutionCtx<'_, dyn ErasedContext, Alloc, Caller>
+where
+    Alloc: ScopedAlloc,
+    Caller: fmt::Debug + QcMemory,
+    <Caller as QcMemory>::Scalar: Into<Option<VmScalar>>,
+{
+    fn read_scalar(&self, index: usize) -> anyhow::Result<VmScalar> {
+        self.get_scalar(index)
+    }
+
+    fn read_vec3(&self, index: usize) -> anyhow::Result<Vec3> {
+        self.get_vec3(index)
     }
 }
 
@@ -180,23 +342,13 @@ where
     Caller: fmt::Debug + QcMemory,
     <Caller as QcMemory>::Scalar: Into<Option<VmScalar>>,
 {
-    /// Reads the value at `addr` as type `ty`. A null of any type (e.g. fteqcc's `__NULL__`,
-    /// a float `0`) reads as the null of `ty`; any other type mismatch is an error.
+    /// See [`get_typed`].
     pub(crate) fn get_typed<I>(&self, addr: I, ty: Type) -> anyhow::Result<VmValue>
     where
         I: TryInto<usize>,
         I::Error: std::error::Error + Send + Sync + 'static,
     {
-        Ok(match ty {
-            Type::Vector => self.get_vec3(addr)?.into(),
-            Type::AnyScalar => self.get_scalar::<_, VmValue>(addr)?,
-            Type::Entity => self.get_scalar::<_, EntityRef>(addr)?.into(),
-            Type::Function => self.get_scalar::<_, VmFunctionRef>(addr)?.into(),
-            Type::Float => self.get_scalar::<_, f32>(addr)?.into(),
-            Type::String => self.get_scalar::<_, StringRef>(addr)?.into(),
-            Type::Field => self.get_scalar::<_, FieldPtr>(addr)?.into(),
-            Type::Void => Default::default(),
-        })
+        get_typed(self, addr.try_into()?, ty)
     }
 
     pub(crate) fn enter_builtin(
@@ -206,32 +358,7 @@ where
         num_args: usize,
     ) -> anyhow::Result<[VmScalar; 3]> {
         let sig = builtin.dyn_signature()?;
-        if sig.len() != num_args {
-            // This is expected for variadic builtins like `sprint`.
-            debug!(
-                "Builtin {} called with {num_args} args, but it takes {}",
-                name,
-                sig.len(),
-            );
-        }
-
-        let params = function_args()
-            .take(num_args)
-            .zip(sig)
-            .map(|(ArgAddr { addr, .. }, ty)| {
-                let mut scalars = <[VmScalar; 3]>::from(self.get_typed(addr, ty)?);
-                // The type of an untyped argument isn't known, so keep all of its scalars in case
-                // it's a vector (see `FnCall::vector_arg`).
-                if ty == Type::AnyScalar {
-                    for (i, scalar) in scalars.iter_mut().enumerate().skip(1) {
-                        *scalar = self
-                            .get_scalar::<_, VmScalar>(usize::from(addr) + i)
-                            .unwrap_or_default();
-                    }
-                }
-                Ok(scalars)
-            })
-            .collect::<anyhow::Result<ArrayVec<[VmScalar; 3], MAX_ARGS>>>()?;
+        let params = builtin_params(self, name, &sig, num_args)?;
 
         let vm_value: VmValue = self
             .with_builtin_call(name, RawArgs(params), |call| builtin.dyn_call(call))
@@ -427,31 +554,15 @@ where
     fn load_scalar(&mut self, entity: i16, field: i16, out_ptr: i16) -> anyhow::Result<()> {
         let ent: EntityRef = self.get_scalar(entity)?;
         let FieldPtr(ptr) = self.get_scalar(field)?;
-
-        let value = self
-            .context
-            .dyn_entity_get(ent, ptr.0.try_into()?, Type::AnyScalar, self.entity_def)
-            .map_err(|e| entity_addr_error(e, ptr.0))?;
-
-        self.set(
-            out_ptr,
-            VmScalar::try_from(value).map_err(|_| {
-                anyhow::format_err!("Field {} is a vector, but was loaded as a scalar", ptr.0)
-            })?,
-        )
+        let value = load_field_scalar(&*self.context, self.entity_def, ent, ptr.0)?;
+        self.set(out_ptr, value)
     }
 
     // LOAD_V: load vector field from entity
     fn op_load_v(&mut self, entity: i16, field: i16, out_ptr: i16) -> anyhow::Result<()> {
         let ent: EntityRef = self.get_scalar(entity)?;
         let FieldPtr(ptr) = self.get_scalar(field)?;
-
-        let value: Vec3 = self
-            .context
-            .dyn_entity_get(ent, ptr.0.try_into()?, Type::Vector, self.entity_def)
-            .map_err(|e| entity_addr_error(e, ptr.0))?
-            .try_into()?;
-
+        let value = load_field_vector(&*self.context, self.entity_def, ent, ptr.0)?;
         self.set_vec3(out_ptr, value)
     }
 
@@ -476,13 +587,8 @@ where
         }
 
         let value = self.to_value(self.get_typed(src_ptr, ty)?)?;
-        let EntityField { entity, field } = self.get_scalar(out_ptr)?;
-
-        self.context
-            .dyn_entity_set(entity, field.0.try_into()?, value, self.entity_def)
-            .map_err(|e| entity_addr_error(e, field.0))?;
-
-        Ok(())
+        let field = self.get_scalar(out_ptr)?;
+        store_field(&mut *self.context, self.entity_def, field, value)
     }
 
     fn op_storep_v(&mut self, src_ptr: i16, out_ptr: i16, unused: i16) -> anyhow::Result<()> {
@@ -491,13 +597,8 @@ where
         }
 
         let f = self.get_vec3(src_ptr)?;
-        let EntityField { entity, field } = self.get_scalar(out_ptr)?;
-
-        self.context
-            .dyn_entity_set(entity, field.0.try_into()?, f.into(), self.entity_def)
-            .map_err(|e| entity_addr_error(e, field.0))?;
-
-        Ok(())
+        let field = self.get_scalar(out_ptr)?;
+        store_field(&mut *self.context, self.entity_def, field, f.into())
     }
 
     fn scalar_binop<T, F, O>(
@@ -625,30 +726,12 @@ where
         Ok(())
     }
 
-    /// Whether two strings have the same contents, for `EQ_S` and `NE_S`.
-    ///
-    /// Quake compares strings with `strcmp`, and string 0 (the null string) is `""`, so unlike
-    /// [`QcString`]'s own equality the null string equals the empty string here. QuakeC relies on
-    /// this: e.g. `if (self.targetname != "")` is how Arcane Dimensions checks whether a map set
-    /// `targetname`.
-    fn string_content_eq(&self, a: &StringRef, b: &StringRef) -> anyhow::Result<bool> {
-        if let (StringRef::Id(a), StringRef::Id(b)) = (a, b)
-            && a == b
-        {
-            return Ok(true);
-        }
-
-        let a = self.string_table.bytes(a)?.unwrap_or_default();
-        let b = self.string_table.bytes(b)?.unwrap_or_default();
-        Ok(a == b)
-    }
-
     // EQ_S: Test equality of two strings
     fn op_eq_s(&mut self, s1_ptr: i16, s2_ptr: i16, out_ptr: i16) -> anyhow::Result<()> {
         let s1: StringRef = self.get_scalar(s1_ptr)?;
         let s2: StringRef = self.get_scalar(s2_ptr)?;
 
-        self.set(out_ptr, self.string_content_eq(&s1, &s2)?)?;
+        self.set(out_ptr, string_content_eq(self.string_table, &s1, &s2)?)?;
 
         Ok(())
     }
@@ -694,7 +777,7 @@ where
         let s1: StringRef = self.get_scalar(s1_ptr)?;
         let s2: StringRef = self.get_scalar(s2_ptr)?;
 
-        self.set(out_ptr, !self.string_content_eq(&s1, &s2)?)?;
+        self.set(out_ptr, !string_content_eq(self.string_table, &s1, &s2)?)?;
 
         Ok(())
     }
@@ -778,11 +861,7 @@ where
 
         let string_ref = self.get_scalar::<_, StringRef>(s_ofs)?;
 
-        // Like Quake (`!a->string || !*PR_GetString(a->string)`), the empty string is false too.
-        let is_false = self
-            .string_table
-            .bytes(&string_ref)?
-            .is_none_or(<[u8]>::is_empty);
+        let is_false = string_is_false(self.string_table, &string_ref)?;
 
         self.set(out_ptr, is_false)
     }
@@ -850,9 +929,11 @@ where
     ) -> anyhow::Result<()> {
         let frame_id: f32 = self.get_scalar(frame_id_addr)?;
         let think_function_ref: VmFunctionRef = self.get_scalar(think_function_addr)?;
-
-        let think_function = self.to_value(think_function_ref.into())?;
-
-        self.context.dyn_state(frame_id, think_function)
+        state(
+            &mut *self.context,
+            self.string_table,
+            frame_id,
+            think_function_ref,
+        )
     }
 }

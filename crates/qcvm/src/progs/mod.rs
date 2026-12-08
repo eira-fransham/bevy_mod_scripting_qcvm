@@ -3,7 +3,7 @@ pub mod globals;
 
 use std::{cmp::Ordering, ffi::CStr, fmt, ops::Deref, sync::Arc};
 
-use crate::{HashMap, QcString, userdata::DynEq as _};
+use crate::{HashMap, QcString};
 #[cfg(feature = "reflect")]
 use bevy_reflect::Reflect;
 use glam::Vec3;
@@ -389,7 +389,9 @@ impl PartialEq for VmFunctionRef {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Ptr(lhs), Self::Ptr(rhs)) => lhs == rhs,
-            (Self::Extern(lhs), Self::Extern(rhs)) => lhs.dyn_eq(&**rhs),
+            // Compare the functions themselves: `lhs.dyn_eq` would compare the `Arc`, which is
+            // never equal to the function that `rhs` points to.
+            (Self::Extern(lhs), Self::Extern(rhs)) => **lhs == **rhs,
             _ => false,
         }
     }

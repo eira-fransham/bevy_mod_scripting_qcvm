@@ -332,7 +332,8 @@ where
     }
 
     fn dyn_ne(&self, other: &dyn Any) -> bool {
-        other.downcast_ref().is_some_and(|other| self != other)
+        // Values of different types are never equal.
+        other.downcast_ref().is_none_or(|other| self != other)
     }
 }
 
