@@ -2555,3 +2555,128 @@ fn malformed_statements() {
         assert!(error.contains("in main"), "{name}: {error}");
     }
 }
+
+/// A program whose `main` calls `bump`, which adds one (via a local) to the global `x`, which
+/// starts as `initial`. Returns the program, the address of `x` and the index of `main`.
+fn bump_program(initial: f32, op: Opcode) -> (Program, u16, i32) {
+    let mut p = Program::new();
+    let x = p.float("x", initial);
+    let one = p.float("one", 1.);
+    let bump_ptr = p.function_ptr(1);
+    let bump = p.function("bump", &[], 1, |local| {
+        vec![
+            stmt(op, x, one, local),
+            stmt(O::StoreF, local, x, 0),
+            stmt(O::Done, 0, 0, 0),
+        ]
+    });
+    assert_eq!(bump, 1);
+    let main = p.function("main", &[], 0, |_| {
+        vec![stmt(O::Call0, bump_ptr, 0, 0), stmt(O::Done, 0, 0, 0)]
+    });
+    (p, x, main)
+}
+
+/// VMs loaded from the same `progs.dat` can share compiled code, each with its own globals.
+#[test]
+fn compiled_code_is_shared() {
+    let (p, x, main) = bump_program(1., O::AddF);
+    let first = p.build();
+    first.prepare().unwrap();
+    let Some(code) = first.compiled() else {
+        // The interpreter never compiles anything.
+        assert_eq!(test_backend(), crate::Backend::Interpreter);
+        return;
+    };
+
+    // Initial values aren't part of the code, so a `progs.dat` that only differs in them can
+    // share it too.
+    let (p, _, _) = bump_program(10., O::AddF);
+    let second = p.build();
+    assert!(second.prepare_with(&code).unwrap());
+    // Already prepared.
+    assert!(!second.prepare_with(&code).unwrap());
+
+    run(&first, &mut TestContext::default(), main).unwrap();
+    assert_eq!(read_float(&first, x), 2.);
+    assert_eq!(read_float(&second, x), 10.);
+
+    // The code outlives the VM that compiled it.
+    drop((first, code));
+    run(&second, &mut TestContext::default(), main).unwrap();
+    run(&second, &mut TestContext::default(), main).unwrap();
+    assert_eq!(read_float(&second, x), 12.);
+}
+
+/// Compiled code is only reused by VMs that it was compiled for. Others compile their own.
+#[test]
+fn compiled_code_requires_matching_progs() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<crate::CompiledProgs>();
+
+    let (p, _, _) = bump_program(1., O::AddF);
+    let vm = p.build();
+    vm.prepare().unwrap();
+    let Some(code) = vm.compiled() else {
+        assert_eq!(test_backend(), crate::Backend::Interpreter);
+        return;
+    };
+
+    // Different statements.
+    let (p, x, main) = bump_program(1., O::SubF);
+    let other = p.build();
+    assert!(!other.prepare_with(&code).unwrap());
+    run(&other, &mut TestContext::default(), main).unwrap();
+    assert_eq!(read_float(&other, x), 0.);
+
+    // Different options.
+    let (p, _, _) = bump_program(1., O::AddF);
+    let other = p.build_with(VmOptions {
+        max_statements: std::num::NonZeroU32::new(1234).unwrap(),
+        ..VmOptions::default()
+    });
+    assert!(!other.prepare_with(&code).unwrap());
+
+    // Different host globals, including after the code was reused.
+    let (p, x, _) = bump_program(1., O::AddF);
+    let mut other = p.build();
+    assert!(other.prepare_with(&code).unwrap());
+    other.add_host_globals([x]);
+    assert!(!other.prepare_with(&code).unwrap());
+    let (p, x, _) = bump_program(1., O::AddF);
+    let mut other = p.build();
+    other.add_host_globals([x]);
+    assert!(!other.prepare_with(&code).unwrap());
+}
+
+/// VMs that share compiled code can run it on several threads at once.
+#[test]
+fn shared_code_runs_concurrently() {
+    let (p, x, main) = bump_program(0., O::AddF);
+    let first = p.build();
+    first.prepare().unwrap();
+    let Some(code) = first.compiled() else {
+        assert_eq!(test_backend(), crate::Backend::Interpreter);
+        return;
+    };
+    let vms = std::iter::once(first)
+        .chain((0..3).map(|_| {
+            let vm = bump_program(0., O::AddF).0.build();
+            assert!(vm.prepare_with(&code).unwrap());
+            vm
+        }))
+        .collect::<Vec<_>>();
+
+    std::thread::scope(|s| {
+        for vm in &vms {
+            s.spawn(move || {
+                for _ in 0..1000 {
+                    run(vm, &mut TestContext::default(), main).unwrap();
+                }
+            });
+        }
+    });
+    for vm in &vms {
+        assert_eq!(read_float(vm, x), 1000.);
+    }
+}

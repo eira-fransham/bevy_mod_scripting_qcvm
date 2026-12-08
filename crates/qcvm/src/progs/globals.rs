@@ -119,6 +119,13 @@ impl GlobalRegistry {
         self.host.get(index).copied().unwrap_or(false)
     }
 
+    /// For each address in the globals lump, whether the host may provide the global there (see
+    /// [`GlobalRegistry::is_host`]).
+    #[allow(dead_code, reason = "only used by the JIT backend")]
+    pub(crate) fn host_mask(&self) -> &[bool] {
+        &self.host
+    }
+
     /// The number of globals, i.e. the size of the globals lump in words.
     #[inline]
     pub fn len(&self) -> usize {

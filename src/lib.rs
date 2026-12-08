@@ -27,6 +27,10 @@
 //!   and distinguishes the null string from other empty strings.
 //! - Functions defined by the `progs.dat` are references to a [`QcFunction`].
 //! - Field references are references to a [`QcField`].
+//!
+//! With the JIT backend (see [`qcvm::Backend::Jit`] and [`QcVmConfig::options`]), the code that a
+//! `progs.dat` compiles to is cached in the [`QcCompileCache`] resource, so that loading the same
+//! `progs.dat` again (e.g. when changing level) doesn't compile it again.
 
 #![deny(missing_docs)]
 
@@ -36,6 +40,7 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     fmt,
+    hash::{DefaultHasher, Hash as _, Hasher as _},
     num::NonZero,
     sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak},
 };
@@ -43,6 +48,7 @@ use std::{
 use bevy_ecs::{
     component::{Component, ComponentId},
     entity::Entity,
+    resource::Resource,
     storage::SparseSetIndex as _,
     world::World,
     world::WorldId,
@@ -1702,20 +1708,167 @@ impl fmt::Debug for QcVmContext {
     }
 }
 
+/// The code that the JIT backend (see [`qcvm::Backend::Jit`]) compiled recently loaded
+/// `progs.dat`s to, so that loading one again (e.g. when changing level) doesn't compile it again.
+///
+/// [`QcScriptingPlugin`] adds this resource with [`QcCompileCache::DEFAULT_CAPACITY`]; insert one
+/// before adding the plugin, or call [`QcCompileCache::set_capacity`], to keep more or fewer.
+/// When it's full, the code that was used least recently is dropped, which frees it once no VM is
+/// running it. VMs that use the interpreter never add anything to it.
+///
+/// Entries are found by the contents of the `progs.dat`, and code is only reused for a VM that it
+/// was compiled for (see [`qcvm::QcVm::prepare_with`]): a VM with e.g. different options or host
+/// globals compiles its own code (which then replaces the cached code).
+#[derive(Resource, Clone)]
+pub struct QcCompileCache(Arc<parking_lot::Mutex<CompileCacheInner>>);
+
+struct CompileCacheInner {
+    capacity: usize,
+    /// By the hash of the `progs.dat` (see [`QcCompileCache::key`]), most recently used first.
+    entries: VecDeque<(u64, qcvm::CompiledProgs)>,
+}
+
+impl Default for QcCompileCache {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_CAPACITY)
+    }
+}
+
+impl fmt::Debug for QcCompileCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = self.0.lock();
+        f.debug_struct("QcCompileCache")
+            .field("capacity", &inner.capacity)
+            .field("len", &inner.entries.len())
+            .finish()
+    }
+}
+
+impl QcCompileCache {
+    /// The number of `progs.dat`s that are cached by default, which is enough for e.g. a server's
+    /// `progs.dat` and a client's `csprogs.dat`.
+    pub const DEFAULT_CAPACITY: usize = 4;
+
+    /// A cache that keeps the code of up to `capacity` `progs.dat`s. With a capacity of 0, nothing
+    /// is cached.
+    pub fn new(capacity: usize) -> Self {
+        Self(Arc::new(parking_lot::Mutex::new(CompileCacheInner {
+            capacity,
+            entries: VecDeque::new(),
+        })))
+    }
+
+    /// The number of `progs.dat`s whose code is kept.
+    pub fn capacity(&self) -> usize {
+        self.0.lock().capacity
+    }
+
+    /// Sets the number of `progs.dat`s whose code is kept, dropping the least recently used code
+    /// if there's more than that.
+    pub fn set_capacity(&self, capacity: usize) {
+        let mut inner = self.0.lock();
+        inner.capacity = capacity;
+        inner.entries.truncate(capacity);
+    }
+
+    /// The number of `progs.dat`s whose code is cached.
+    pub fn len(&self) -> usize {
+        self.0.lock().entries.len()
+    }
+
+    /// Whether no code is cached.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Drops all of the cached code.
+    pub fn clear(&self) {
+        self.0.lock().entries.clear();
+    }
+
+    /// The key of a `progs.dat` with the contents `progs`. Collisions only mean that the code
+    /// isn't reused, as [`qcvm::QcVm::prepare_with`] checks it.
+    fn key(progs: &[u8]) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        progs.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// The code cached for `key`, which is now the most recently used.
+    fn get(&self, key: u64) -> Option<qcvm::CompiledProgs> {
+        let mut inner = self.0.lock();
+        let index = inner.entries.iter().position(|(k, _)| *k == key)?;
+        let entry = inner.entries.remove(index)?;
+        let code = entry.1.clone();
+        inner.entries.push_front(entry);
+        Some(code)
+    }
+
+    /// Caches `code` for `key`, replacing any code that is cached for it.
+    fn insert(&self, key: u64, code: qcvm::CompiledProgs) {
+        let mut inner = self.0.lock();
+        inner.entries.retain(|(k, _)| *k != key);
+        if inner.capacity > 0 {
+            inner.entries.push_front((key, code));
+            let capacity = inner.capacity;
+            inner.entries.truncate(capacity);
+        }
+    }
+
+    /// The cache of the world of the current thread's script context, if it has one.
+    fn current() -> Option<Self> {
+        thread_context()
+            .ok()?
+            .world
+            .with_world_access(|world| world.get_resource::<Self>().cloned())
+            .ok()
+            .flatten()
+    }
+}
+
 /// Prepares `vm` to run (e.g. compiling it, for the JIT backend) once its host globals are known.
 /// A failure is only logged here: every call into the VM returns the same error.
-fn prepare_vm(vm: &qcvm::QcVm) {
-    if let Err(e) = vm.prepare() {
-        error!("Failed to prepare QuakeC VM: {e:#}");
+///
+/// With a cache and the key of the `progs.dat`, cached code is reused if it can be, and the VM's
+/// code is cached. Returns whether cached code was reused.
+fn prepare_vm(vm: &qcvm::QcVm, cache: Option<(&QcCompileCache, u64)>) -> bool {
+    let result = match cache.and_then(|(cache, key)| cache.get(key)) {
+        Some(code) => vm.prepare_with(&code),
+        None => vm.prepare().map(|()| false),
+    };
+    let reused = match result {
+        Ok(reused) => reused,
+        Err(e) => {
+            error!("Failed to prepare QuakeC VM: {e:#}");
+            return false;
+        }
+    };
+
+    if reused {
+        debug!("Reusing compiled QuakeC code");
     }
+    if let (Some((cache, key)), Some(code)) = (cache, vm.compiled()) {
+        cache.insert(key, code);
+    }
+    reused
 }
 
 impl QcVmContext {
     /// Creates a context for `vm`, with globals stored on `worldspawn` and the defs and builtins of
     /// `config`.
-    pub fn new(mut vm: qcvm::QcVm, worldspawn: Entity, config: &QcVmConfig) -> Self {
+    pub fn new(vm: qcvm::QcVm, worldspawn: Entity, config: &QcVmConfig) -> Self {
+        Self::new_cached(vm, worldspawn, config, None)
+    }
+
+    /// [`QcVmContext::new`], reusing code from `cache` (see [`prepare_vm`]).
+    fn new_cached(
+        mut vm: qcvm::QcVm,
+        worldspawn: Entity,
+        config: &QcVmConfig,
+        cache: Option<(&QcCompileCache, u64)>,
+    ) -> Self {
         let caches = VmCaches::new(&mut vm, &*config.defs, config.host_globals);
-        prepare_vm(&vm);
+        let _ = prepare_vm(&vm, cache);
         Self {
             vm: Arc::new(parking_lot::RwLock::new(vm)),
             reflect_to_value: default_reflect_to_value,
@@ -1748,10 +1901,15 @@ impl QcVmContext {
     /// QuakeC from this VM (e.g. from a builtin) or holds the guard from [`QcVmContext::vm`]:
     /// reloads requested from inside a call have to be deferred until the call returns (e.g. by
     /// sending a message that is handled by a system).
-    pub fn replace_vm(&self, mut vm: qcvm::QcVm) {
+    pub fn replace_vm(&self, vm: qcvm::QcVm) {
+        self.replace_vm_cached(vm, None);
+    }
+
+    /// [`QcVmContext::replace_vm`], reusing code from `cache` (see [`prepare_vm`]).
+    fn replace_vm_cached(&self, mut vm: qcvm::QcVm, cache: Option<(&QcCompileCache, u64)>) {
         // Prepare the new VM before locking, so that running QuakeC isn't blocked while it compiles.
         let caches = Arc::new(VmCaches::new(&mut vm, &*self.defs, self.host_global_names));
-        prepare_vm(&vm);
+        let _ = prepare_vm(&vm, cache);
         let mut current = self.vm.write();
         *self.caches.write() = caches;
         *current = vm;
@@ -2148,7 +2306,11 @@ impl IntoScriptPluginParams for QcScriptingPlugin {
                 vm_config.options.clone(),
             )
             .map_err(qc_interop_error)?;
-            let mut out = QcVmContext::new(vm, worldspawn, &vm_config);
+            let cache = QcCompileCache::current();
+            let cache = cache
+                .as_ref()
+                .map(|cache| (cache, QcCompileCache::key(content)));
+            let mut out = QcVmContext::new_cached(vm, worldspawn, &vm_config, cache);
             out.attachment = Some(context_key.clone());
 
             for init in config.context_initialization_callbacks {
@@ -2183,7 +2345,11 @@ impl IntoScriptPluginParams for QcScriptingPlugin {
             .map_err(qc_interop_error)?;
             // Every clone of the context (including the ones held by function values) shares the
             // VM, so they all see the new one.
-            previous_context.replace_vm(vm);
+            let cache = QcCompileCache::current();
+            let cache = cache
+                .as_ref()
+                .map(|cache| (cache, QcCompileCache::key(content)));
+            previous_context.replace_vm_cached(vm, cache);
 
             // Hosts set up per-VM state from the `progs.dat` (e.g. which functions it defines)
             // in these, which has to be redone for the new `progs.dat`.
@@ -2231,7 +2397,8 @@ impl GetPluginThreadConfig<QcScriptingPlugin> for QcScriptingPlugin {
 
 impl bevy_app::Plugin for QcScriptingPlugin {
     fn build(&self, app: &mut bevy_app::App) {
-        app.register_type::<QcEntity>()
+        app.init_resource::<QcCompileCache>()
+            .register_type::<QcEntity>()
             .register_type::<QcWorldspawn>()
             .register_type::<QcOwnedBy>()
             .register_type::<QcString>();
@@ -2311,6 +2478,88 @@ mod tests {
         ScriptValue::Reference(
             ReflectReference::new_component_ref::<QcEntity>(entity, world).unwrap(),
         )
+    }
+
+    /// Loads [`empty_progs`] with `backend`, or `None` if the backend isn't available.
+    fn empty_vm(backend: qcvm::Backend) -> Option<qcvm::QcVm> {
+        empty_vm_with(qcvm::VmOptions {
+            backend,
+            ..Default::default()
+        })
+    }
+
+    fn empty_vm_with(options: qcvm::VmOptions) -> Option<qcvm::QcVm> {
+        qcvm::QcVm::load_with_options(std::io::Cursor::new(empty_progs()), &EMPTY_DEFS, options)
+            .ok()
+    }
+
+    #[test]
+    fn compile_cache_reuses_code() {
+        let Some(first) = empty_vm(qcvm::Backend::Jit) else {
+            // `qcvm` was built without the JIT.
+            return;
+        };
+        let cache = QcCompileCache::default();
+        let key = QcCompileCache::key(&empty_progs());
+
+        assert!(!prepare_vm(&first, Some((&cache, key))));
+        assert_eq!(cache.len(), 1);
+        let second = empty_vm(qcvm::Backend::Jit).unwrap();
+        assert!(prepare_vm(&second, Some((&cache, key))));
+        assert_eq!(cache.len(), 1);
+
+        // A VM that the code wasn't compiled for compiles its own, which replaces it.
+        let other_options = qcvm::VmOptions {
+            backend: qcvm::Backend::Jit,
+            max_statements: NonZero::new(1234).unwrap(),
+            ..Default::default()
+        };
+        let other = empty_vm_with(other_options.clone()).unwrap();
+        assert!(!prepare_vm(&other, Some((&cache, key))));
+        assert_eq!(cache.len(), 1);
+        let another = empty_vm_with(other_options).unwrap();
+        assert!(prepare_vm(&another, Some((&cache, key))));
+
+        // The interpreter never caches anything.
+        let cache = QcCompileCache::default();
+        let interpreted = empty_vm(qcvm::Backend::Interpreter).unwrap();
+        assert!(!prepare_vm(&interpreted, Some((&cache, key))));
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn compile_cache_evicts_least_recently_used() {
+        let Some(vm) = empty_vm(qcvm::Backend::Jit) else {
+            return;
+        };
+        vm.prepare().unwrap();
+        let code = vm.compiled().unwrap();
+        let keys = |cache: &QcCompileCache| {
+            cache
+                .0
+                .lock()
+                .entries
+                .iter()
+                .map(|(key, _)| *key)
+                .collect::<Vec<_>>()
+        };
+
+        let cache = QcCompileCache::new(2);
+        cache.insert(1, code.clone());
+        cache.insert(2, code.clone());
+        assert!(cache.get(1).is_some());
+        cache.insert(3, code.clone());
+        assert_eq!(keys(&cache), [3, 1]);
+        assert!(cache.get(2).is_none());
+
+        cache.set_capacity(1);
+        assert_eq!(keys(&cache), [3]);
+        cache.clear();
+        assert!(cache.is_empty());
+
+        cache.set_capacity(0);
+        cache.insert(1, code);
+        assert!(cache.is_empty());
     }
 
     #[test]

@@ -7,17 +7,21 @@
 //! - [`codegen`]: lowering functions to Cranelift IR.
 //! - [`runtime`]: calls between functions, and the helpers that generated code calls.
 //!
+//! - [`inputs`]: what compiled code depends on.
+//!
 //! Every QuakeC function is compiled up front, and calls between them go through
-//! [`runtime::rt_call`], which checks the call like the interpreter does.
+//! [`runtime::rt_call`], which checks the call like the interpreter does. The code ([`JitCode`])
+//! doesn't depend on any VM's state, so VMs with the same `progs.dat` can share it.
 
 mod abi;
 mod cfg;
 mod codegen;
+mod inputs;
 mod resolve;
 mod runtime;
 mod state;
 
-use std::{cell::Cell, fmt};
+use std::{cell::Cell, fmt, sync::Arc};
 
 use anyhow::Context as _;
 use cranelift_codegen::settings::{self, Configurable as _};
@@ -32,44 +36,43 @@ use crate::{
     userdata::{ErasedContext, ErasedFunction},
 };
 
-/// A `progs.dat` compiled to native code, along with the globals that the code runs against.
-pub(crate) struct JitProgram {
+/// The native code for a `progs.dat`, which any number of VMs with the same [`inputs`] can share
+/// (see [`JitCode::matches`]). It doesn't depend on the state of any VM: compiled functions are
+/// passed the VM's globals (in `JitCtx`) and their frame.
+///
+/// [`inputs`]: inputs::CodeInputs
+pub(crate) struct JitCode {
     /// Kept alive (and never changed) for as long as the generated code may run.
     _code: CodeMemory,
-    state: state::JitState,
     /// Every function, by index.
-    functions: Box<[runtime::CompiledFn]>,
+    functions: Box<[runtime::CodeFn]>,
+    inputs: inputs::CodeInputs,
 }
 
-impl fmt::Debug for JitProgram {
+impl fmt::Debug for JitCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("JitProgram")
-            .field("state", &self.state)
+        f.debug_struct("JitCode")
+            .field("functions", &self.functions.len())
             .finish_non_exhaustive()
     }
 }
 
-impl JitProgram {
-    /// Compiles `progs`. The globals start with their current values in `progs`.
-    pub(crate) fn compile(progs: &Progs, compat: &Compat) -> anyhow::Result<Box<Self>> {
-        let _ = compat;
+impl JitCode {
+    /// Compiles every function in `progs`.
+    pub(crate) fn compile(progs: &Progs, compat: &Compat) -> anyhow::Result<Arc<Self>> {
         if size_of::<usize>() != 8 {
             anyhow::bail!("The JIT backend only supports 64-bit machines");
         }
 
+        let inputs = inputs::CodeInputs::new(progs, compat);
         let mut module = new_module()?;
-        let state = state::JitState::new(progs)?;
-        let inner = state.lock();
-        // The globals are never reallocated, so generated code can use their address directly.
-        let globals = inner.globals().as_ptr().cast::<abi::Slot>();
-
         let call_conv = module.isa().default_call_conv();
         let sig = codegen::signature(call_conv);
         let mut ctx = module.make_context();
         let mut builder_ctx = FunctionBuilderContext::new();
         let mut ids = Vec::new();
 
-        for def in progs.functions.iter() {
+        for def in inputs.functions() {
             let Some(function) = def.as_qc() else {
                 ids.push(None);
                 continue;
@@ -81,9 +84,8 @@ impl JitProgram {
             codegen::FunctionCompiler::compile(
                 builder,
                 call_conv,
-                progs,
+                &inputs,
                 function,
-                globals,
                 module.target_config(),
             );
             module
@@ -95,40 +97,106 @@ impl JitProgram {
 
         module.finalize_definitions()?;
 
-        let functions = progs
-            .functions
+        let functions = inputs
+            .functions()
             .iter()
             .zip(ids)
-            .map(|(def, id)| {
-                let code = id.map(|id| {
+            .map(|(def, id)| runtime::CodeFn {
+                code: id.map(|id| {
                     let code = module.get_finalized_function(id);
                     // SAFETY: the function was compiled with `codegen::signature`, which matches
                     // `NativeFn`.
                     unsafe { std::mem::transmute::<*const u8, runtime::NativeFn>(code) }
-                });
-                let frame = def.as_qc().map(|f| f.frame_range()).unwrap_or_default();
-                let mut initial_frame = progs
+                }),
+                frame: def.as_qc().map(|f| f.frame_range()).unwrap_or_default(),
+            })
+            .collect();
+
+        Ok(Arc::new(Self {
+            _code: CodeMemory(Some(module)),
+            functions,
+            inputs,
+        }))
+    }
+
+    /// Whether this code was compiled for `progs` and `compat`, so that a VM with them can run it.
+    pub(crate) fn matches(&self, progs: &Progs, compat: &Compat) -> bool {
+        self.inputs.matches(progs, compat)
+    }
+}
+
+/// A `progs.dat` compiled to native code, along with the globals that the code runs against.
+pub(crate) struct JitProgram {
+    /// Only ever run with this program's `progs`, which it was compiled for.
+    code: Arc<JitCode>,
+    state: state::JitState,
+    /// The initial values of each function's frame, by index (see `CodeFn::frame`).
+    initial_frames: Box<[Box<[abi::Slot]>]>,
+}
+
+impl fmt::Debug for JitProgram {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JitProgram")
+            .field("code", &self.code)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+impl JitProgram {
+    /// Compiles `progs`. The globals start with their current values in `progs`.
+    pub(crate) fn compile(progs: &Progs, compat: &Compat) -> anyhow::Result<Box<Self>> {
+        Self::new(JitCode::compile(progs, compat)?, progs, compat)
+    }
+
+    /// A program that runs `code`, which must have been compiled for `progs` and `compat` (see
+    /// [`JitCode::matches`]). The globals start with their current values in `progs`.
+    pub(crate) fn new(
+        code: Arc<JitCode>,
+        progs: &Progs,
+        compat: &Compat,
+    ) -> anyhow::Result<Box<Self>> {
+        // Running code compiled for other inputs would be unsound, so this is always checked.
+        if !code.matches(progs, compat) {
+            anyhow::bail!("The compiled code is for a different `progs.dat`. This is a bug!");
+        }
+
+        let state = state::JitState::new(progs)?;
+        let inner = state.lock();
+        let initial_frames = code
+            .functions
+            .iter()
+            .map(|function| {
+                let mut initial = progs
                     .globals
-                    .maximal_initial_range(frame.clone())
+                    .maximal_initial_range(function.frame.clone())
                     .iter()
                     .map(|value| inner.to_slot(value.clone()))
                     .collect::<anyhow::Result<Vec<_>>>()?;
-                initial_frame.resize(frame.len(), abi::Slot::VOID);
-
-                Ok(runtime::CompiledFn {
-                    code,
-                    frame,
-                    initial_frame: initial_frame.into(),
-                })
+                initial.resize(function.frame.len(), abi::Slot::VOID);
+                Ok(initial.into())
             })
             .collect::<anyhow::Result<_>>()?;
-
         drop(inner);
+
         Ok(Box::new(Self {
-            _code: CodeMemory(Some(module)),
+            code,
             state,
-            functions,
+            initial_frames,
         }))
+    }
+
+    /// The code that this program runs.
+    pub(crate) fn code(&self) -> &Arc<JitCode> {
+        &self.code
+    }
+
+    /// The function with index `index`, and the initial values of its frame.
+    pub(super) fn function(&self, index: usize) -> Option<(&runtime::CodeFn, &[abi::Slot])> {
+        Some((
+            self.code.functions.get(index)?,
+            self.initial_frames.get(index)?,
+        ))
     }
 
     pub(crate) fn run(
@@ -203,14 +271,16 @@ struct CodeMemory(Option<JITModule>);
 // so it is never accessed from two threads at once. The generated code it holds is immutable, and
 // only accesses memory through the pointers it is passed.
 unsafe impl Send for CodeMemory {}
-// SAFETY: see above: `&CodeMemory` gives no access to the module.
+// SAFETY: see above: `&CodeMemory` gives no access to the module. The generated code may run on
+// several threads at once, as it keeps no state of its own.
 unsafe impl Sync for CodeMemory {}
 
 impl Drop for CodeMemory {
     fn drop(&mut self) {
         if let Some(module) = self.0.take() {
-            // SAFETY: function pointers into the module are only held by the `JitProgram` that
-            // owns it (and by its callers, which borrow it), so none outlive this.
+            // SAFETY: function pointers into the module are only held by the `JitCode` that owns
+            // it (and by callers, which borrow a `JitProgram` that holds the `JitCode`), so none
+            // outlive this.
             unsafe { module.free_memory() };
         }
     }

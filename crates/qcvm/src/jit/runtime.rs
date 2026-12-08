@@ -87,13 +87,11 @@ pub(crate) mod truth {
 
 /// A compiled function, by its index in the function table.
 #[derive(Debug)]
-pub(crate) struct CompiledFn {
+pub(crate) struct CodeFn {
     /// The compiled code, or `None` for builtins.
     pub code: Option<NativeFn>,
     /// The addresses stored in the function's frame (see `QcFunctionRef::frame_range`).
     pub frame: Range<usize>,
-    /// The initial values of the frame.
-    pub initial_frame: Box<[Slot]>,
 }
 
 /// A failure inside compiled code, on its way out to the host.
@@ -107,6 +105,8 @@ enum Failure {
 /// Generated code only passes this on, so its layout doesn't matter. It is only accessed through
 /// shared references, as calls nest: e.g. a helper calls a function that calls another helper.
 pub(crate) struct JitCtx<'a> {
+    /// The VM's globals, which generated code loads from here (see [`JitCtx::GLOBALS_OFFSET`]).
+    globals: *const Slot,
     program: &'a JitProgram,
     progs: &'a Progs,
     compat: &'a Compat,
@@ -123,6 +123,9 @@ pub(crate) struct JitCtx<'a> {
 }
 
 impl<'a> JitCtx<'a> {
+    /// The offset of the address of the globals, for generated code.
+    pub(crate) const GLOBALS_OFFSET: i32 = std::mem::offset_of!(JitCtx<'static>, globals) as i32;
+
     pub(crate) fn new(
         program: &'a JitProgram,
         progs: &'a Progs,
@@ -132,6 +135,8 @@ impl<'a> JitCtx<'a> {
         depth: &'a Cell<usize>,
     ) -> Self {
         Self {
+            // The globals are never reallocated, so their address stays valid.
+            globals: state.globals().as_ptr().cast::<Slot>(),
             program,
             progs,
             compat,
@@ -182,8 +187,8 @@ impl<'a> JitCtx<'a> {
         let def = self.progs.functions.get_by_index(index)?;
         let compiled = usize::try_from(index)
             .ok()
-            .and_then(|index| self.program.functions.get(index));
-        let (Some(compiled), Some(qc)) = (compiled, def.as_qc()) else {
+            .and_then(|index| self.program.function(index));
+        let (Some((compiled, initial_frame)), Some(qc)) = (compiled, def.as_qc()) else {
             anyhow::bail!("{} is not a QuakeC function", def.name);
         };
         let code = compiled
@@ -199,7 +204,7 @@ impl<'a> JitCtx<'a> {
         }
         self.depth.set(depth + 1);
 
-        let result = with_frame(&compiled.initial_frame, |frame| {
+        let result = with_frame(initial_frame, |frame| {
             copy_args(self, qc, args, frame)?;
 
             let mut ret = [Slot::VOID; 3];
@@ -876,9 +881,8 @@ pub(crate) unsafe extern "C" fn rt_call(
         let function = VmFunctionRef::try_from(ctx.state.to_scalar(unsafe { *function })?)?;
         let range = ctx
             .program
-            .functions
-            .get(caller as usize)
-            .map(|caller| caller.frame.clone())
+            .function(caller as usize)
+            .map(|(caller, _)| caller.frame.clone())
             .unwrap_or_default();
         let args = ArgSource::Frame {
             frame,

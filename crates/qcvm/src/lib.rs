@@ -29,6 +29,8 @@ use crate::{
 };
 
 mod backend;
+
+pub use backend::CompiledProgs;
 mod defs;
 mod entity;
 mod host;
@@ -1505,6 +1507,31 @@ impl QcVm {
     pub fn prepare(&self) -> anyhow::Result<()> {
         self.engine.prepare(&self.progs, &self.compat)?;
         Ok(())
+    }
+
+    /// Like [`QcVm::prepare`], but reuses `compiled` (from [`QcVm::compiled`] of another VM) if it
+    /// was compiled for the same `progs.dat`, rather than compiling again. Returns whether it was
+    /// reused.
+    ///
+    /// `compiled` is only reused if this VM's `progs.dat`, host globals (see
+    /// [`QcVm::add_host_globals`]) and options are exactly those it was compiled for. Otherwise
+    /// the `progs.dat` is compiled as usual, so passing code from any VM is safe. Nothing happens
+    /// (and this returns `false`) if the VM is already prepared, or if it uses the interpreter.
+    ///
+    /// As for [`QcVm::prepare`], call this after [`QcVm::add_host_globals`].
+    pub fn prepare_with(&self, compiled: &CompiledProgs) -> anyhow::Result<bool> {
+        self.engine
+            .prepare_with(&self.progs, &self.compat, compiled)
+    }
+
+    /// The native code that the VM runs, once the JIT backend has compiled it (e.g. by
+    /// [`QcVm::prepare`]), for other VMs loaded from the same `progs.dat` to reuse (see
+    /// [`QcVm::prepare_with`]). Always `None` for the interpreter.
+    ///
+    /// Holding on to it keeps the code in memory after this VM is dropped, e.g. to cache it while
+    /// the `progs.dat` is reloaded.
+    pub fn compiled(&self) -> Option<CompiledProgs> {
+        self.engine.compiled_code()
     }
 
     /// The options that the VM was loaded with.

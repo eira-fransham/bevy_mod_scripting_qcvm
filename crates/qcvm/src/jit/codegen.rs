@@ -20,11 +20,11 @@ use cranelift_frontend::FunctionBuilder;
 use super::{
     abi::tag,
     cfg::{Cfg, Exit, Target},
-    resolve::{Access, Loc, Mem, resolve, resolve_index},
+    inputs::CodeInputs,
+    resolve::{Access, GlobalLayout as _, Loc, Mem, resolve, resolve_index},
     runtime::{self, fail, truth},
 };
 use crate::{
-    load::Progs,
     ops::Opcode,
     progs::functions::{QcFunctionRef, Statement},
 };
@@ -71,7 +71,9 @@ enum Pending {
 pub(crate) struct FunctionCompiler<'a, 'b> {
     b: FunctionBuilder<'b>,
     call_conv: CallConv,
-    progs: &'a Progs,
+    /// Everything that the code depends on. Nothing else is read, so that the code can be reused
+    /// for any VM with the same inputs (see `JitCode::matches`).
+    inputs: &'a CodeInputs,
     /// The function's index in the function table.
     index: i32,
     statements: &'a [Statement],
@@ -103,14 +105,13 @@ pub(crate) struct FunctionCompiler<'a, 'b> {
 }
 
 impl<'a, 'b> FunctionCompiler<'a, 'b> {
-    /// Lowers `function` (with index `index`) into `b`, whose function has the [`signature`].
-    /// `globals` is the address of the globals.
+    /// Lowers `function`, one of the functions of `inputs`, into `b`, whose function has the
+    /// [`signature`].
     pub(crate) fn compile(
         mut b: FunctionBuilder<'b>,
         call_conv: CallConv,
-        progs: &'a Progs,
+        inputs: &'a CodeInputs,
         function: QcFunctionRef<'a>,
-        globals: *const super::abi::Slot,
         frontend_config: TargetFrontendConfig,
     ) {
         let entry = b.create_block();
@@ -130,7 +131,14 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         let arg_b = slot(&mut b, SLOT as u32);
         let vec_tmp = slot(&mut b, SLOT as u32);
         let out_tmp = slot(&mut b, 8);
-        let globals = b.ins().iconst(I64, globals as i64);
+        // The globals belong to the VM that runs the code, rather than to the code, so that code
+        // can be shared between VMs.
+        let globals = b.ins().load(
+            I64,
+            MemFlagsData::trusted(),
+            ctx,
+            runtime::JitCtx::GLOBALS_OFFSET,
+        );
 
         // Nothing has been returned yet, so the return value reads as zero.
         let zero = b.ins().iconst(I64, 0);
@@ -143,7 +151,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         let mut compiler = Self {
             b,
             call_conv,
-            progs,
+            inputs,
             index: function.def.index,
             statements,
             frame: function.frame_range(),
@@ -380,12 +388,12 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
     }
 
     fn resolve_index(&self, index: usize, access: Access) -> Loc {
-        resolve_index(index, access, &self.frame, &self.progs.globals)
+        resolve_index(index, access, &self.frame, self.inputs)
     }
 
     /// Reads the scalar at operand `addr`, like `ExecutionCtx::get_scalar::<VmScalar>`.
     fn read(&mut self, addr: i16) -> SlotVal {
-        match resolve(addr, Access::Read, &self.frame, &self.progs.globals) {
+        match resolve(addr, Access::Read, &self.frame, self.inputs) {
             Loc::Negative => {
                 self.fail(fail::NEGATIVE_ADDRESS, addr.into());
                 self.dummy()
@@ -640,7 +648,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
             return [zero; 3];
         };
 
-        if !self.progs.globals.is_host(index) {
+        if !self.inputs.is_host(index) {
             return [0, 1, 2].map(|i| self.read_f32_index(index + i));
         }
 
@@ -693,7 +701,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
             }
         };
 
-        if !self.progs.globals.is_host(index) {
+        if !self.inputs.is_host(index) {
             return write_components(self);
         }
 
@@ -1080,8 +1088,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
         }
 
         // A vector provided by the host is read or written as a whole, so it needs a typed copy.
-        let is_host =
-            |addr: i16| usize::try_from(addr).is_ok_and(|addr| self.progs.globals.is_host(addr));
+        let is_host = |addr: i16| usize::try_from(addr).is_ok_and(|addr| self.inputs.is_host(addr));
         // Parameter slots are never host globals, even if the host claims them.
         if !PARAMETER_SLOTS.contains(&dst) && (is_host(src) || is_host(dst)) {
             let vec = self.read_vec(src);
@@ -1101,7 +1108,7 @@ impl<'a, 'b> FunctionCompiler<'a, 'b> {
             // `RETURN` always copies three words, even for scalars, so the last two can be past
             // the end of the globals, which reads as `void`. Errors also read as `void`.
             let value = match usize::try_from(addr.wrapping_add(i)) {
-                Ok(index) if index < self.progs.globals.len() => {
+                Ok(index) if index < self.inputs.len() => {
                     let loc = self.resolve_index(index, Access::Read);
                     self.read_loc(loc, true)
                 }

@@ -17,6 +17,25 @@ use std::ops::Range;
 
 use crate::{RETURN_ADDRS, progs::globals::GlobalRegistry};
 
+/// What [`resolve`] needs to know about the globals: how many there are, and which the host may
+/// provide.
+pub(crate) trait GlobalLayout {
+    /// The number of globals, see `GlobalRegistry::len`.
+    fn len(&self) -> usize;
+    /// Whether the host may provide the global at `index`, see `GlobalRegistry::is_host`.
+    fn is_host(&self, index: usize) -> bool;
+}
+
+impl GlobalLayout for GlobalRegistry {
+    fn len(&self) -> usize {
+        GlobalRegistry::len(self)
+    }
+
+    fn is_host(&self, index: usize) -> bool {
+        GlobalRegistry::is_host(self, index)
+    }
+}
+
 /// Whether an operand is read or written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Access {
@@ -55,7 +74,7 @@ pub(crate) fn resolve(
     addr: i16,
     access: Access,
     frame: &Range<usize>,
-    globals: &GlobalRegistry,
+    globals: &impl GlobalLayout,
 ) -> Loc {
     match usize::try_from(addr) {
         Ok(addr) => resolve_index(addr, access, frame, globals),
@@ -68,7 +87,7 @@ pub(crate) fn resolve_index(
     addr: usize,
     access: Access,
     frame: &Range<usize>,
-    globals: &GlobalRegistry,
+    globals: &impl GlobalLayout,
 ) -> Loc {
     let mem = resolve_mem(addr, access, frame, globals.len());
     if globals.is_host(addr) {

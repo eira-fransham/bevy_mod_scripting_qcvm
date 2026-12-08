@@ -150,7 +150,7 @@ pub struct QcFunctionBody {
     pub statements: ArcSlice<[Statement]>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FunctionBody {
     Progs(QcFunctionBody),
     Builtin,

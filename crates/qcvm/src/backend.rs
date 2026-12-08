@@ -5,14 +5,34 @@
 //! rest of the crate can be written against the JIT unconditionally.
 
 #[cfg(feature = "jit")]
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
+use std::{fmt, sync::Arc};
 
 use crate::{Backend, Compat, load::Progs};
 
 #[cfg(feature = "jit")]
-pub(crate) use crate::jit::JitProgram;
+pub(crate) use crate::jit::{JitCode, JitProgram};
 #[cfg(not(feature = "jit"))]
-pub(crate) use stub::JitProgram;
+pub(crate) use stub::{JitCode, JitProgram};
+
+/// The native code that the JIT backend compiled a `progs.dat` to, which other VMs loaded from the
+/// same `progs.dat` can reuse instead of compiling it again (see [`QcVm::prepare_with`]). This is
+/// cheap to clone, and the code is freed once no VM or clone uses it.
+///
+/// Get one from a prepared VM with [`QcVm::compiled`]. Without the `jit` feature there is no way to
+/// get one, but the type still exists, so that hosts can be written without depending on the
+/// feature.
+///
+/// [`QcVm::prepare_with`]: crate::QcVm::prepare_with
+/// [`QcVm::compiled`]: crate::QcVm::compiled
+#[derive(Clone)]
+pub struct CompiledProgs(Arc<JitCode>);
+
+impl fmt::Debug for CompiledProgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("CompiledProgs").field(&self.0).finish()
+    }
+}
 
 /// The VM's execution engine.
 #[derive(Debug)]
@@ -59,6 +79,46 @@ impl Engine {
         }
     }
 
+    /// Like [`Engine::prepare`], but runs `code` rather than compiling, if it was compiled for
+    /// `progs` and `compat`. Returns whether `code` is used: it isn't if the engine was already
+    /// prepared, or if it doesn't match (in which case the `progs.dat` is compiled as usual).
+    pub(crate) fn prepare_with(
+        &self,
+        progs: &Progs,
+        compat: &Compat,
+        code: &CompiledProgs,
+    ) -> anyhow::Result<bool> {
+        match self {
+            Self::Interpreter => {
+                let _ = (progs, compat, code);
+                Ok(false)
+            }
+            #[cfg(feature = "jit")]
+            Self::Jit(program) => {
+                let mut reused = false;
+                let program = program.get_or_init(|| {
+                    if code.0.matches(progs, compat) {
+                        reused = true;
+                        JitProgram::new(code.0.clone(), progs, compat)
+                    } else {
+                        JitProgram::compile(progs, compat)
+                    }
+                    .map_err(Arc::new)
+                });
+                match program {
+                    Ok(_) => Ok(reused),
+                    Err(e) => Err(anyhow::format_err!("{e:#}")),
+                }
+            }
+        }
+    }
+
+    /// The code of the compiled program, for other VMs to share (see [`Engine::prepare_with`]).
+    pub(crate) fn compiled_code(&self) -> Option<CompiledProgs> {
+        self.compiled()
+            .map(|program| CompiledProgs(program.code().clone()))
+    }
+
     /// The compiled program, if the JIT is used and has already compiled the `progs.dat`.
     ///
     /// Until then, globals are stored in the [`GlobalRegistry`](crate::progs::globals::GlobalRegistry)
@@ -102,7 +162,14 @@ mod stub {
     #[derive(Debug)]
     pub(crate) enum JitProgram {}
 
+    #[derive(Debug)]
+    pub(crate) enum JitCode {}
+
     impl JitProgram {
+        pub(crate) fn code(&self) -> &std::sync::Arc<JitCode> {
+            match *self {}
+        }
+
         pub(crate) fn run(
             &self,
             _: &Progs,
