@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "bevy_mod_scripting_qcvm"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "bevy_app",
  "bevy_asset",
@@ -2046,7 +2046,7 @@ dependencies = [
 
 [[package]]
 name = "qcvm"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "arc-slice",
@@ -2071,7 +2071,7 @@ dependencies = [
 
 [[package]]
 name = "qcvm-defs-csqc"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "qcvm",
  "qcvm-defs-quake1",
@@ -2080,7 +2080,7 @@ dependencies = [
 
 [[package]]
 name = "qcvm-defs-quake1"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "num",
  "qcvm",
@@ -2197,7 +2197,7 @@ dependencies = [
 
 [[package]]
 name = "run-qc"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
