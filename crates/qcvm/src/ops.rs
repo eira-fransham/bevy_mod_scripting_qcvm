@@ -362,6 +362,7 @@ where
 
         let vm_value: VmValue = self
             .with_builtin_call(name, RawArgs(params), |call| builtin.dyn_call(call))
+            .and_then(|result| result)
             .with_context(|| format!("in builtin {}", name))?
             .into();
 

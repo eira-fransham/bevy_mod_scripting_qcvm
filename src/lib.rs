@@ -395,6 +395,9 @@ struct BevyScriptContext {
     /// The caches of the VM that is running, which can't be replaced while it runs.
     caches: Arc<VmCaches>,
     world: std::cell::OnceCell<WorldCache>,
+    /// Entities that are known to belong to this VM (see [`check_owner`]), so that entities read
+    /// from fields and globals don't need to be checked again during this call.
+    owned: std::cell::RefCell<hashbrown::HashSet<Entity>>,
 }
 
 impl fmt::Debug for BevyScriptContext {
@@ -413,6 +416,7 @@ impl BevyScriptContext {
             caches: context.caches(),
             context,
             world: Default::default(),
+            owned: Default::default(),
         }
     }
 
@@ -439,7 +443,27 @@ impl BevyScriptContext {
 
     /// Converts a host value to QuakeC, using the cached world.
     fn to_qcvm(&self, value: &ScriptValue) -> Result<qcvm::Value, InteropError> {
-        bms_to_qcvm_in(value, &self.context, WorldSource::Cached(self.world()?))
+        let entity = match value {
+            ScriptValue::Reference(r)
+                if let ReflectBase::Component(entity, _) = *r.base.base_id()
+                    && r.base.type_id() == TypeId::of::<QcEntity>() =>
+            {
+                Some(entity)
+            }
+            _ => None,
+        };
+        if let Some(entity) = entity
+            && self.owned.borrow().contains(&entity)
+        {
+            return Ok(self.context.entity_value(entity));
+        }
+
+        let converted = bms_to_qcvm_in(value, &self.context, WorldSource::Cached(self.world()?))?;
+        if let Some(entity) = entity {
+            // Converting it checked that it belongs to this VM.
+            self.owned.borrow_mut().insert(entity);
+        }
+        Ok(converted)
     }
 
     /// Converts a QuakeC value for the host, using the cached world.
@@ -798,6 +822,28 @@ impl BevyScriptContext {
         ))
     }
 
+    /// Returns `Ok` if `entity` was removed, as writes to removed entities are dropped, and
+    /// otherwise `error`, which writing `field` of `entity` failed with.
+    fn drop_removed_write(
+        &self,
+        entity: Entity,
+        field: &dyn fmt::Display,
+        error: AddrError<InteropError>,
+    ) -> Result<(), AddrError<anyhow::Error>> {
+        let removed = self.is_removed(entity).map_err(|e| AddrError::Other {
+            error: anyhow::format_err!("{e}"),
+        })?;
+        if !removed {
+            return Err(anyhow_addr_error(error));
+        }
+
+        // This used to be a warning, but vanilla Quake's `bubble_bob` writes to an entity after
+        // freeing it. Probably other functions in vanilla or other progs do it too, other engines
+        // ignore it.
+        debug!("Dropped a write to field {field} of removed entity {entity}");
+        Ok(())
+    }
+
     fn set_field_by_name(
         &mut self,
         entity: Entity,
@@ -899,17 +945,22 @@ impl ErasedContext for BevyScriptContext {
         entity_def: &EntityTypeDef,
     ) -> Result<qcvm::Value, AddrError<anyhow::Error>> {
         let entity = self.entity(erased_ent);
-        if self.is_removed(entity).map_err(|e| AddrError::Other {
-            error: anyhow::format_err!("{e}"),
-        })? {
-            return Ok(qcvm::Value::zero(ty));
-        }
+        let removed = || {
+            self.is_removed(entity).map_err(|e| AddrError::Other {
+                error: anyhow::format_err!("{e}"),
+            })
+        };
 
-        let (key, _) = self
-            .field_key(field, ty, entity_def)
-            .map_err(anyhow_addr_error)?;
-        let value = interop_error_to_addr_error(self.magic_get::<QcEntity>(entity, key))
-            .map_err(anyhow_addr_error)?;
+        // Whether the entity was removed is only checked if the access fails, as it almost never
+        // was.
+        let value = self.field_key(field, ty, entity_def).and_then(|(key, _)| {
+            interop_error_to_addr_error(self.magic_get::<QcEntity>(entity, key))
+        });
+        let value = match value {
+            Ok(value) => value,
+            Err(_) if removed()? => return Ok(qcvm::Value::zero(ty)),
+            Err(e) => return Err(anyhow_addr_error(e)),
+        };
 
         self.to_qcvm(&value).map_err(|e| AddrError::Other {
             error: anyhow::format_err!("{e}"),
@@ -923,31 +974,29 @@ impl ErasedContext for BevyScriptContext {
         value: qcvm::Value,
         entity_def: &EntityTypeDef,
     ) -> Result<(), AddrError<anyhow::Error>> {
-        let (key, ty) = self
-            .field_key(field, lookup_type(&value), entity_def)
-            .map_err(anyhow_addr_error)?;
         let entity = self.entity(erased_ent);
-        if self.is_removed(entity).map_err(|e| AddrError::Other {
-            error: anyhow::format_err!("{e}"),
-        })? {
-            let name = match &key {
-                ScriptValue::String(name) => name.to_string(),
-                other => format!("{other:?}"),
-            };
-            // This used to be a warning, but vanilla Quake's `bubble_bob` writes to an
-            // entity after freeing it. Probably other functions in vanilla or other progs
-            // do it too, other engines ignore it.
-            debug!("Dropped a write to field {name} of removed entity {entity}");
-            return Ok(());
-        }
-        let value = self
-            .to_bms(&value.or_zero(ty))
-            .map_err(|e| AddrError::Other {
-                error: anyhow::format_err!("{e}"),
-            })?;
+        let (key, ty) = match self.field_key(field, lookup_type(&value), entity_def) {
+            Ok(found) => found,
+            Err(e) => return self.drop_removed_write(entity, &field, e),
+        };
+        let value = match self.to_bms(&value.or_zero(ty)) {
+            Ok(value) => value,
+            Err(error) => {
+                return self.drop_removed_write(entity, &field, AddrError::Other { error });
+            }
+        };
 
-        interop_error_to_addr_error(self.magic_set::<QcEntity>(entity, key, value))
-            .map_err(anyhow_addr_error)
+        // As for gets, whether the entity was removed is only checked if the access fails.
+        match interop_error_to_addr_error(self.magic_set::<QcEntity>(entity, key.clone(), value)) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let name = match &key {
+                    ScriptValue::String(name) => name.to_string(),
+                    other => format!("{other:?}"),
+                };
+                self.drop_removed_write(entity, &name, e)
+            }
+        }
     }
 
     fn dyn_global(&self, def: u16, ty: Type) -> Result<qcvm::Value, AddrError<anyhow::Error>> {

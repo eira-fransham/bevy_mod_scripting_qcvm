@@ -401,6 +401,12 @@ struct TestContext {
     states: Vec<(f32, Value)>,
     /// Values passed to the `record` builtin.
     recorded: Vec<Value>,
+    /// How many times host fields were read and written (see [`EntityHandle::get`] and
+    /// [`EntityHandle::set`]).
+    host_gets: std::cell::Cell<usize>,
+    host_sets: usize,
+    /// The value of `float_field` of entity 1 when each `OP_STATE` ran.
+    state_saw: Vec<Value>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -453,6 +459,7 @@ impl EntityHandle for TestEnt {
         context: &TestContext,
         field: TestFieldAddr,
     ) -> Result<Value, AddrError<TestError>> {
+        context.host_gets.set(context.host_gets.get() + 1);
         let (root, component) = field.vector_field_or_scalar();
         let component = (root != field).then_some(component);
         Ok(get_field(
@@ -470,6 +477,7 @@ impl EntityHandle for TestEnt {
         field: TestFieldAddr,
         value: Value,
     ) -> Result<(), AddrError<TestError>> {
+        context.host_sets += 1;
         let (root, component) = field.vector_field_or_scalar();
         let component = (root != field).then_some(component);
         set_field(
@@ -640,6 +648,18 @@ impl Context for TestContext {
                         .unwrap()
                 }),
                 b"hello" => builtin(&[], |_, _| Value::try_from("hello").unwrap()),
+                // Records what the host has stored in `float_field` of entity 1.
+                b"peek" => builtin(&[], |ctx, _| {
+                    let value = get_field(&ctx.fields, 1, "float_field", Type::Float, None);
+                    ctx.recorded.push(value);
+                    Value::Void
+                }),
+                // Stores 100 in `float_field` of entity 1, from the host.
+                b"poke" => builtin(&[], |ctx, _| {
+                    let key = (1, "float_field".to_owned());
+                    ctx.fields.insert(key, Value::Float(100.));
+                    Value::Void
+                }),
                 // Records the builtin number it was declared with.
                 name if name.starts_with(b"which") => {
                     let number = def.builtin_number().expect("builtins have numbers") as f32;
@@ -667,6 +687,8 @@ impl Context for TestContext {
     }
 
     fn state(&mut self, frame: f32, think_fn: Value) -> anyhow::Result<()> {
+        let saw = get_field(&self.fields, 1, "float_field", Type::Float, None);
+        self.state_saw.push(saw);
         self.states.push((frame, think_fn));
         Ok(())
     }
@@ -2679,4 +2701,233 @@ fn shared_code_runs_concurrently() {
     for vm in &vms {
         assert_eq!(read_float(vm, x), 1000.);
     }
+}
+
+// Host access cache ===============================================================================
+
+fn cached_options() -> VmOptions {
+    VmOptions {
+        cache_host_access: true,
+        ..VmOptions::default()
+    }
+}
+
+/// With [`VmOptions::cache_host_access`], stores reach the host when a builtin is called and when
+/// the call returns, and loads of cached fields don't ask the host.
+#[test]
+fn access_cache_defers_stores_until_builtins() {
+    for cache in [false, true] {
+        let mut p = Program::new();
+        let ent = p.entity("ent");
+        let float_field = p.field("float_field", VmScalarType::Float);
+        let peek = p.builtin("peek", &[]);
+        let peek_ptr = p.function_ptr(peek);
+        let three = p.float("three", 3.);
+        let five = p.float("five", 5.);
+        let loaded = p.float("loaded", 0.);
+        let ptr = 900;
+
+        let main = p.function("main", &[], 0, |_| {
+            vec![
+                stmt(O::Address, ent, float_field, ptr),
+                stmt(O::StorePF, three, ptr, 0),
+                stmt(O::LoadF, ent, float_field, loaded),
+                stmt(O::Call0, peek_ptr, 0, 0),
+                stmt(O::StorePF, five, ptr, 0),
+                stmt(O::Done, 0, 0, 0),
+            ]
+        });
+        let options = match cache {
+            true => cached_options(),
+            false => VmOptions::default(),
+        };
+        let vm = p.build_with(options);
+        set_entity(&vm, ent, 1);
+
+        let mut ctx = TestContext::default();
+        run(&vm, &mut ctx, main).unwrap();
+
+        assert_eq!(read_float(&vm, loaded), 3., "cache: {cache}");
+        assert_eq!(ctx.recorded, [Value::Float(3.)], "cache: {cache}");
+        assert_eq!(ctx.fields[&(1, "float_field".into())], Value::Float(5.));
+        assert_eq!(ctx.host_sets, 2, "cache: {cache}");
+        // The load after the store doesn't ask the host.
+        let gets = if cache { 0 } else { 1 };
+        assert_eq!(ctx.host_gets.get(), gets, "cache: {cache}");
+    }
+}
+
+/// QuakeC sees what a builtin stored, rather than what it had cached before the builtin.
+#[test]
+fn access_cache_sees_stores_by_builtins() {
+    let mut p = Program::new();
+    let ent = p.entity("ent");
+    let float_field = p.field("float_field", VmScalarType::Float);
+    let poke = p.builtin("poke", &[]);
+    let poke_ptr = p.function_ptr(poke);
+    let before = p.float("before", -1.);
+    let after = p.float("after", -1.);
+
+    let main = p.function("main", &[], 0, |_| {
+        vec![
+            stmt(O::LoadF, ent, float_field, before),
+            stmt(O::Call0, poke_ptr, 0, 0),
+            stmt(O::LoadF, ent, float_field, after),
+            stmt(O::Done, 0, 0, 0),
+        ]
+    });
+    let vm = p.build_with(cached_options());
+    set_entity(&vm, ent, 1);
+
+    let mut ctx = TestContext::default();
+    run(&vm, &mut ctx, main).unwrap();
+    assert_eq!(read_float(&vm, before), 0.);
+    assert_eq!(read_float(&vm, after), 100.);
+}
+
+/// A vector field and its components share cache entries, and a vector stored whole reaches the
+/// host as one store.
+#[test]
+fn access_cache_vector_components_alias() {
+    let mut p = Program::new();
+    let ent = p.entity("ent");
+    let _float_field = p.field("float_field", VmScalarType::Float);
+    let vector_field = p.field("vector_field", VmType::Vector);
+    let vector_field_y = p.field_ref("vector_field_y", 2);
+    let vector = p.vector("vector", [1., 2., 3.]);
+    let seven = p.float("seven", 7.);
+    let loaded_y = p.float("loaded_y", 0.);
+    let loaded_v = p.vector("loaded_v", [0.; 3]);
+    let ptr = 900;
+
+    let main = p.function("main", &[], 0, |_| {
+        vec![
+            stmt(O::Address, ent, vector_field, ptr),
+            stmt(O::StorePV, vector, ptr, 0),
+            stmt(O::LoadF, ent, vector_field_y, loaded_y),
+            stmt(O::Address, ent, vector_field_y, ptr),
+            stmt(O::StorePF, seven, ptr, 0),
+            stmt(O::LoadV, ent, vector_field, loaded_v),
+            stmt(O::Done, 0, 0, 0),
+        ]
+    });
+    let vm = p.build_with(cached_options());
+    set_entity(&vm, ent, 1);
+
+    let mut ctx = TestContext::default();
+    run(&vm, &mut ctx, main).unwrap();
+
+    assert_eq!(read_float(&vm, loaded_y), 2.);
+    assert_eq!(read_vector(&vm, loaded_v), [1., 7., 3.]);
+    assert_eq!(
+        ctx.fields[&(1, "vector_field".into())],
+        Value::Vector([1., 7., 3.].into())
+    );
+    assert_eq!(ctx.host_gets.get(), 0);
+    assert_eq!(ctx.host_sets, 1);
+}
+
+/// `OP_STATE` sees the stores before it.
+#[test]
+fn access_cache_flushes_before_state() {
+    let mut p = Program::new();
+    let ent = p.entity("ent");
+    let float_field = p.field("float_field", VmScalarType::Float);
+    let frame = p.float("frame", 4.);
+    let think = p.function("think", &[], 0, |_| vec![stmt(O::Done, 0, 0, 0)]);
+    let think_ptr = p.function_ptr(think);
+    let ptr = 900;
+
+    let main = p.function("main", &[], 0, |_| {
+        vec![
+            stmt(O::Address, ent, float_field, ptr),
+            stmt(O::StorePF, frame, ptr, 0),
+            stmt(O::State, frame, think_ptr, 0),
+            stmt(O::Done, 0, 0, 0),
+        ]
+    });
+    let vm = p.build_with(cached_options());
+    set_entity(&vm, ent, 1);
+
+    let mut ctx = TestContext::default();
+    run(&vm, &mut ctx, main).unwrap();
+    assert_eq!(ctx.state_saw, [Value::Float(4.)]);
+}
+
+/// Stores made before an error still reach the host.
+#[test]
+fn access_cache_flushes_on_error() {
+    let mut p = Program::new();
+    let ent = p.entity("ent");
+    let float_field = p.field("float_field", VmScalarType::Float);
+    let null_ptr = p.function_ptr(0);
+    let six = p.float("six", 6.);
+    let ptr = 900;
+
+    let main = p.function("main", &[], 0, |_| {
+        vec![
+            stmt(O::Address, ent, float_field, ptr),
+            stmt(O::StorePF, six, ptr, 0),
+            stmt(O::Call0, null_ptr, 0, 0),
+            stmt(O::Done, 0, 0, 0),
+        ]
+    });
+    let vm = p.build_with(cached_options());
+    set_entity(&vm, ent, 1);
+
+    let mut ctx = TestContext::default();
+    run(&vm, &mut ctx, main).unwrap_err();
+    assert_eq!(ctx.fields[&(1, "float_field".into())], Value::Float(6.));
+}
+
+/// QuakeC called from a builtin sees the stores made before the builtin, and the caller sees the
+/// stores made by it.
+#[test]
+fn access_cache_nested_calls() {
+    let mut p = Program::new();
+    let ent = p.entity("ent");
+    let float_field = p.field("float_field", VmScalarType::Float);
+    let callback = p.builtin("callback", &[ArgSize::Scalar, ArgSize::Scalar]);
+    let callback_ptr = p.function_ptr(callback);
+    let record = p.builtin("record", &[ArgSize::Scalar]);
+    let record_ptr = p.function_ptr(record);
+    let two = p.float("two", 2.);
+    let loaded = p.float("loaded", 0.);
+    let ptr = 900;
+
+    // Records `float_field`, then doubles it.
+    let inner = p.function("inner", &[ArgSize::Scalar], 2, |locals| {
+        let tmp = locals + 1;
+        vec![
+            stmt(O::LoadF, ent, float_field, tmp),
+            stmt(O::StoreF, tmp, 4, 0),
+            stmt(O::Call1, record_ptr, 0, 0),
+            stmt(O::LoadF, ent, float_field, tmp),
+            stmt(O::MulF, tmp, two, tmp),
+            stmt(O::Address, ent, float_field, ptr),
+            stmt(O::StorePF, tmp, ptr, 0),
+            stmt(O::Done, 0, 0, 0),
+        ]
+    });
+    let inner_ptr = p.function_ptr(inner);
+
+    let main = p.function("main", &[], 0, |_| {
+        vec![
+            stmt(O::Address, ent, float_field, ptr),
+            stmt(O::StorePF, two, ptr, 0),
+            stmt(O::StoreFnc, inner_ptr, 4, 0),
+            stmt(O::StoreF, two, 7, 0),
+            stmt(O::Call2, callback_ptr, 0, 0),
+            stmt(O::LoadF, ent, float_field, loaded),
+            stmt(O::Done, 0, 0, 0),
+        ]
+    });
+    let vm = p.build_with(cached_options());
+    set_entity(&vm, ent, 1);
+
+    let mut ctx = TestContext::default();
+    run(&vm, &mut ctx, main).unwrap();
+    assert_eq!(ctx.recorded, [Value::Float(2.)]);
+    assert_eq!(read_float(&vm, loaded), 4.);
+    assert_eq!(ctx.fields[&(1, "float_field".into())], Value::Float(4.));
 }

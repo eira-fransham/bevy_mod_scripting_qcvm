@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{
     ANONYMOUS_FUNCTION_NAME, CallSite, Compat, MAX_CALL_DEPTH, QcMemory, QcString, RETURN_ADDRS,
-    RawArgs, Value, function_args, host,
+    RawArgs, Value, access_cache, function_args, host,
     load::Progs,
     ops::{self, VmMemory},
     progs::{
@@ -241,13 +241,15 @@ impl<'a> JitCtx<'a> {
             state: self.state,
             depth: self.depth,
         };
-        let value: VmValue = builtin
-            .dyn_call(FnCall {
-                context: self.context_mut(),
-                args: &RawArgs(params),
-                strings: &self.progs.string_table,
-                functions: &self.progs.functions,
-                reentry: &mut reentry,
+        let value: VmValue = access_cache::host_context(self.context_mut())
+            .and_then(|context| {
+                builtin.dyn_call(FnCall {
+                    context,
+                    args: &RawArgs(params),
+                    strings: &self.progs.string_table,
+                    functions: &self.progs.functions,
+                    reentry: &mut reentry,
+                })
             })
             .with_context(|| format!("in builtin {name}"))?
             .into();
@@ -453,15 +455,19 @@ impl Reentry for JitReentry<'_> {
         function: QcFunctionRef<'_>,
         args: &dyn QcMemory<Scalar = Option<VmScalar>>,
     ) -> anyhow::Result<[VmScalar; 3]> {
-        let ctx = JitCtx::new(
-            self.program,
-            self.progs,
-            self.compat,
-            self.state,
-            context,
-            self.depth,
-        );
-        let [a, b, c] = ctx.call_qc(function.def.index, &ArgSource::Host(args))?;
+        let enabled = self.compat.options.cache_host_access;
+        let entity_def = &self.progs.entity_def;
+        let [a, b, c] = access_cache::with_access_cache(enabled, context, entity_def, |context| {
+            JitCtx::new(
+                self.program,
+                self.progs,
+                self.compat,
+                self.state,
+                context,
+                self.depth,
+            )
+            .call_qc(function.def.index, &ArgSource::Host(args))
+        })?;
         Ok([
             self.state.to_scalar(a)?,
             self.state.to_scalar(b)?,

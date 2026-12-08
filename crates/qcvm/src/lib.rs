@@ -28,6 +28,7 @@ use crate::{
     userdata::{ErasedContext, ErasedFunction, QcType},
 };
 
+mod access_cache;
 mod backend;
 
 pub use backend::CompiledProgs;
@@ -1285,6 +1286,23 @@ pub struct VmOptions {
     pub max_statements: NonZeroU32,
     /// How QuakeC is executed. See [`Backend`].
     pub backend: Backend,
+    /// Whether to cache the host's entity fields and globals during each call into QuakeC, and
+    /// defer QuakeC's stores to them until host code next runs: before a builtin is called, before
+    /// `OP_STATE`, and when the call returns (or fails). Off by default.
+    ///
+    /// This assumes that the host's fields and globals behave like memory: getting or setting one
+    /// only reads or writes that field of the addressed entity (or that global), and a stored value
+    /// reads back unchanged. A host that doesn't behave like this gets stale or unconverted values,
+    /// but nothing unsound: the cache only holds values.
+    ///
+    /// With this on:
+    ///
+    /// - The host only sees QuakeC's stores when it next runs, e.g. in a builtin.
+    /// - An error from a store (e.g. a type mismatch reported by the host) is reported when the
+    ///   stores are flushed, rather than by the statement that stored it.
+    /// - A value that the host would change when it is stored (e.g. by clamping it) reads back
+    ///   unchanged until the stores are flushed.
+    pub cache_host_access: bool,
 }
 
 impl Default for VmOptions {
@@ -1293,6 +1311,7 @@ impl Default for VmOptions {
             missing_arguments: MissingArguments::default(),
             max_statements: const { NonZeroU32::new(MAX_OPS_SINGLE_CALL).unwrap() },
             backend: Backend::default(),
+            cache_host_access: false,
         }
     }
 }
@@ -1684,23 +1703,29 @@ impl QcVm {
         T: QcParams,
         C: ErasedContext,
     {
-        let scalars = match self.engine.prepare(&self.progs, &self.compat)? {
-            Some(jit) => jit.run(
-                &self.progs,
-                &self.compat,
-                context,
-                function.into(),
-                &CallArgs { params },
-            )?,
-            None => {
-                let limits = Limits::new(self.compat.options.max_statements);
-                let global_values = self.progs.globals.lock();
-                with_pooled_bump(|bump| {
-                    self.execution_ctx(context, &limits, &global_values, bump, params)
-                        .execute(function)
-                })?
-            }
-        };
+        let engine = self.engine.prepare(&self.progs, &self.compat)?;
+        let scalars = access_cache::with_access_cache(
+            self.compat.options.cache_host_access,
+            context,
+            &self.progs.entity_def,
+            |context| match engine {
+                Some(jit) => jit.run(
+                    &self.progs,
+                    &self.compat,
+                    context,
+                    function.into(),
+                    &CallArgs { params },
+                ),
+                None => {
+                    let limits = Limits::new(self.compat.options.max_statements);
+                    let global_values = self.progs.globals.lock();
+                    with_pooled_bump(|bump| {
+                        self.execution_ctx(context, &limits, &global_values, bump, params)
+                            .execute(function)
+                    })
+                }
+            },
+        )?;
 
         Ok(ReturnValue::new(scalars, &self.progs.string_table))
     }
@@ -1716,24 +1741,30 @@ impl QcVm {
         T: QcParams,
         C: ErasedContext,
     {
-        let scalars = match self.engine.prepare(&self.progs, &self.compat)? {
-            Some(jit) => jit.run_dynamic(
-                &self.progs,
-                &self.compat,
-                context,
-                function,
-                &CallArgs { params },
-            )?,
-            None => {
-                let num_params = params.count();
-                let limits = Limits::new(self.compat.options.max_statements);
-                let global_values = self.progs.globals.lock();
-                with_pooled_bump(|bump| {
-                    self.execution_ctx(context, &limits, &global_values, bump, params)
-                        .enter_builtin(&ANONYMOUS_FUNCTION_NAME, function, num_params)
-                })?
-            }
-        };
+        let engine = self.engine.prepare(&self.progs, &self.compat)?;
+        let scalars = access_cache::with_access_cache(
+            self.compat.options.cache_host_access,
+            context,
+            &self.progs.entity_def,
+            |context| match engine {
+                Some(jit) => jit.run_dynamic(
+                    &self.progs,
+                    &self.compat,
+                    context,
+                    function,
+                    &CallArgs { params },
+                ),
+                None => {
+                    let num_params = params.count();
+                    let limits = Limits::new(self.compat.options.max_statements);
+                    let global_values = self.progs.globals.lock();
+                    with_pooled_bump(|bump| {
+                        self.execution_ctx(context, &limits, &global_values, bump, params)
+                            .enter_builtin(&ANONYMOUS_FUNCTION_NAME, function, num_params)
+                    })
+                }
+            },
+        )?;
         Ok(ReturnValue::new(scalars, &self.progs.string_table))
     }
 }
@@ -2025,24 +2056,27 @@ impl userdata::Reentry for InterpReentry<'_> {
         function: QcFunctionRef<'_>,
         args: &dyn QcMemory<Scalar = Option<VmScalar>>,
     ) -> anyhow::Result<[VmScalar; 3]> {
-        self.alloc.scoped(|alloc| {
-            ExecutionCtx {
-                alloc,
-                memory: ExecutionMemory {
-                    local: DynArgs(args),
-                    global: self.global,
-                    last_ret: None,
-                },
-                globals: self.globals,
-                backtrace: BacktraceFrame(Some((name, &self.backtrace))),
-                context,
-                limits: self.limits,
-                compat: self.compat,
-                entity_def: self.entity_def,
-                string_table: self.string_table,
-                functions: self.functions,
-            }
-            .execute_def(function)
+        let enabled = self.compat.options.cache_host_access;
+        access_cache::with_access_cache(enabled, context, self.entity_def, |context| {
+            self.alloc.scoped(|alloc| {
+                ExecutionCtx {
+                    alloc,
+                    memory: ExecutionMemory {
+                        local: DynArgs(args),
+                        global: self.global,
+                        last_ret: None,
+                    },
+                    globals: self.globals,
+                    backtrace: BacktraceFrame(Some((name, &self.backtrace))),
+                    context,
+                    limits: self.limits,
+                    compat: self.compat,
+                    entity_def: self.entity_def,
+                    string_table: self.string_table,
+                    functions: self.functions,
+                }
+                .execute_def(function)
+            })
         })
     }
 }
@@ -2053,7 +2087,15 @@ where
     Alloc: ScopedAlloc,
 {
     /// Runs `func` with the context for calling a builtin named `name` with arguments `args`.
-    fn with_builtin_call<F, O>(&mut self, name: &QcString, args: RawArgs, func: F) -> O
+    ///
+    /// If QuakeC's accesses to the host are cached, the cache is flushed first and the builtin is
+    /// given the host's own context (see [`access_cache::host_context`]).
+    fn with_builtin_call<F, O>(
+        &mut self,
+        name: &QcString,
+        args: RawArgs,
+        func: F,
+    ) -> anyhow::Result<O>
     where
         F: FnOnce(userdata::FnCall<'_>) -> O,
     {
@@ -2070,7 +2112,8 @@ where
             functions,
         } = self;
 
-        alloc.scoped(|alloc| {
+        let context = access_cache::host_context(context.as_erased_mut())?;
+        Ok(alloc.scoped(|alloc| {
             let mut reentry = InterpReentry {
                 alloc,
                 global,
@@ -2084,13 +2127,13 @@ where
             };
 
             func(userdata::FnCall {
-                context: context.as_erased_mut(),
+                context,
                 args: &args,
                 strings: string_table,
                 functions,
                 reentry: &mut reentry,
             })
-        })
+        }))
     }
 }
 
