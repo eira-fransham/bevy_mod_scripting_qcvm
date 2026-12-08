@@ -2,7 +2,10 @@ use std::cell::RefCell;
 
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 
-use crate::progs::{GlobalDef, VmScalar, VmScalarType, VmType};
+use crate::{
+    Type,
+    progs::{GlobalDef, VmScalar, VmScalarType, VmType},
+};
 
 /// The values of the globals stored in the VM, see [`GlobalRegistry::lock`].
 #[derive(Debug)]
@@ -50,6 +53,9 @@ pub struct GlobalRegistry {
     /// For each address in the globals lump, whether the host may provide the global there (see
     /// [`GlobalRegistry::is_host`]).
     host: Box<[bool]>,
+    /// For host addresses whose type the defs declare, that type (see
+    /// [`GlobalRegistry::host_type`]).
+    host_types: Box<[Option<Type>]>,
 }
 
 impl GlobalRegistry {
@@ -96,6 +102,7 @@ impl GlobalRegistry {
             defs: defs.into(),
             values: ReentrantMutex::new(GlobalValues(RefCell::new(initial.clone().into()))),
             host: vec![false; initial.len()].into(),
+            host_types: vec![None; initial.len()].into(),
             initial: initial.into(),
         })
     }
@@ -125,6 +132,21 @@ impl GlobalRegistry {
                 *host = true;
             }
         }
+    }
+
+    /// Marks an address that the host provides with a known type, see [`GlobalRegistry::add_host`].
+    pub fn add_host_typed(&mut self, offset: usize, ty: Type) {
+        if let Some(host_ty) = self.host_types.get_mut(offset) {
+            *host_ty = Some(ty);
+        }
+        self.add_host([offset]);
+    }
+
+    /// The type that the defs declare for the host global at `index`, if any. Host globals added
+    /// without a type (with [`GlobalRegistry::add_host`]) have no known type.
+    #[cfg_attr(not(feature = "jit"), expect(dead_code))]
+    pub fn host_type(&self, index: usize) -> Option<Type> {
+        self.host_types.get(index).copied().flatten()
     }
 
     /// The value of a global as specified in the `progs.dat`.

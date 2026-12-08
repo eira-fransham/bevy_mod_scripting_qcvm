@@ -47,7 +47,7 @@ use bevy_ecs::{
     world::World,
     world::WorldId,
 };
-use bevy_log::{debug, warn};
+use bevy_log::{debug, error, warn};
 use bevy_math::Vec3;
 use bevy_mod_scripting_asset::Language;
 use bevy_mod_scripting_bindings::{
@@ -1702,11 +1702,20 @@ impl fmt::Debug for QcVmContext {
     }
 }
 
+/// Prepares `vm` to run (e.g. compiling it, for the JIT backend) once its host globals are known.
+/// A failure is only logged here: every call into the VM returns the same error.
+fn prepare_vm(vm: &qcvm::QcVm) {
+    if let Err(e) = vm.prepare() {
+        error!("Failed to prepare QuakeC VM: {e:#}");
+    }
+}
+
 impl QcVmContext {
     /// Creates a context for `vm`, with globals stored on `worldspawn` and the defs and builtins of
     /// `config`.
     pub fn new(mut vm: qcvm::QcVm, worldspawn: Entity, config: &QcVmConfig) -> Self {
         let caches = VmCaches::new(&mut vm, &*config.defs, config.host_globals);
+        prepare_vm(&vm);
         Self {
             vm: Arc::new(parking_lot::RwLock::new(vm)),
             reflect_to_value: default_reflect_to_value,
@@ -1740,9 +1749,11 @@ impl QcVmContext {
     /// reloads requested from inside a call have to be deferred until the call returns (e.g. by
     /// sending a message that is handled by a system).
     pub fn replace_vm(&self, mut vm: qcvm::QcVm) {
+        // Prepare the new VM before locking, so that running QuakeC isn't blocked while it compiles.
+        let caches = Arc::new(VmCaches::new(&mut vm, &*self.defs, self.host_global_names));
+        prepare_vm(&vm);
         let mut current = self.vm.write();
-        *self.caches.write() =
-            Arc::new(VmCaches::new(&mut vm, &*self.defs, self.host_global_names));
+        *self.caches.write() = caches;
         *current = vm;
         self.functions.clear();
     }

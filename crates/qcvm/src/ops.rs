@@ -14,7 +14,7 @@ use crate::{
         EntityField, EntityRef, FieldPtr, StringRef, VmFunctionRef, VmScalar, VmValue,
         functions::{MAX_ARGS, Statement},
     },
-    userdata::{AddrError, ErasedContext, ErasedFunction, FnCall},
+    userdata::{AddrError, ErasedContext, ErasedFunction},
 };
 
 /// The addresses of the parameter slots that arguments are passed in.
@@ -234,9 +234,7 @@ where
             .collect::<anyhow::Result<ArrayVec<[VmScalar; 3], MAX_ARGS>>>()?;
 
         let vm_value: VmValue = self
-            .with_memory(name, RawArgs(params), |ctx| {
-                builtin.dyn_call(FnCall { execution: ctx })
-            })
+            .with_builtin_call(name, RawArgs(params), |call| builtin.dyn_call(call))
             .with_context(|| format!("in builtin {}", name))?
             .into();
 

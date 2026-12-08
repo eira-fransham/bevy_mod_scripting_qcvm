@@ -9,13 +9,17 @@ use std::{
 
 use anyhow::bail;
 use arrayvec::ArrayVec;
-use bump_scope::BumpScope;
 use snafu::Snafu;
 
 use crate::{
-    Address, AsErasedContext, BuiltinDef, EntityRef, EntityTypeDef, ErasedEntityHandle,
-    ExecutionCtx, FieldDef, FunctionRef, MAX_ARGS, QcMemory, QcParams, ReturnValue, Type, Value,
-    VectorField, VmType, function_args, progs::VmValue,
+    Address, BuiltinDef, EntityRef, EntityTypeDef, ErasedEntityHandle, FieldDef, FunctionRef,
+    MAX_ARGS, QcMemory, QcParams, QcString, ReturnValue, Type, Value, VectorField, VmType,
+    function_args,
+    progs::{
+        StringTable, VmScalar,
+        functions::{FunctionRegistry, QcFunctionRef},
+    },
+    scalar_to_value,
 };
 
 type ErasedAddr = u16;
@@ -417,23 +421,42 @@ pub trait Function: QcType {
     fn call(&self, context: FnCall<'_, Self::Context>) -> Result<Value, Self::Error>;
 }
 
+/// Calls back into QuakeC from a builtin (see [`FnCall::call`]), implemented by each backend.
+pub(crate) trait Reentry {
+    /// Runs the QuakeC function `function` with the arguments `args`, in a frame named `name`.
+    ///
+    /// Argument slots that `args` doesn't provide (i.e. that return `None`) are read from the
+    /// global parameter slots, like any other call from the host.
+    fn call_qc(
+        &mut self,
+        context: &mut dyn ErasedContext,
+        name: &QcString,
+        function: QcFunctionRef<'_>,
+        args: &dyn QcMemory<Scalar = Option<VmScalar>>,
+    ) -> anyhow::Result<[VmScalar; 3]>;
+}
+
 /// The function call context, containing both the user context and the current VM context
 /// (which can be used to call into QuakeC functions).
 pub struct FnCall<'a, T: ?Sized = dyn ErasedContext> {
-    pub(crate) execution: ExecutionCtx<'a, T, BumpScope<'a>, crate::RawArgs>,
+    pub(crate) context: &'a mut T,
+    pub(crate) args: &'a crate::RawArgs,
+    pub(crate) strings: &'a StringTable,
+    pub(crate) functions: &'a FunctionRegistry,
+    pub(crate) reentry: &'a mut dyn Reentry,
 }
 
 impl<T: ?Sized> Deref for FnCall<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        &*self.execution.context
+        &*self.context
     }
 }
 
 impl<T: ?Sized> DerefMut for FnCall<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut *self.execution.context
+        &mut *self.context
     }
 }
 
@@ -441,47 +464,47 @@ impl<T: ?Sized> FnCall<'_, T> {
     /// Explicitly get a mutable reference to the user-provided context. This
     /// is also available via the `Deref`/`DerefMut` implementation
     pub fn context_mut(&mut self) -> &mut T {
-        self.execution.context
+        self.context
     }
 
     /// The number of arguments that the builtin was called with (Quake's `pr_argc`). Arguments
     /// past this are `void`.
     pub fn num_args(&self) -> usize {
-        self.execution.memory.local.0.len()
+        self.args.0.len()
     }
 
     /// Argument `index` read as a vector, if it was passed and its scalars are floats. This is for
     /// untyped arguments (e.g. of variadic builtins like `sprintf`), which are otherwise read as
     /// a single scalar.
     pub fn vector_arg(&self, index: usize) -> Option<glam::Vec3> {
-        let [x, y, z] = self.execution.memory.local.0.get(index)?.clone();
+        let [x, y, z] = self.args.0.get(index)?.clone();
         Some(glam::Vec3::new(
             x.try_into().ok()?,
             y.try_into().ok()?,
             z.try_into().ok()?,
         ))
     }
-}
 
-impl<T> FnCall<'_, T>
-where
-    T: ?Sized + AsErasedContext,
-{
     /// Get an iterator of the arguments to this function. For now, the signature
     /// must be explicitly provided.
     ///
     /// > TODO: The signature should not need to be passed here.
     pub fn arguments(&self, args: &[Type]) -> impl Iterator<Item = anyhow::Result<Value>> {
-        function_args().zip(args).map(|(i, ty)| match ty {
+        // Argument slots always hold a value (`void` if the argument wasn't passed).
+        let get = |addr: u16| -> anyhow::Result<VmScalar> {
+            Ok(self.args.get(addr.into())?.unwrap_or_default())
+        };
+
+        function_args().zip(args).map(move |(i, ty)| match ty {
             Type::Vector => {
-                let [x, y, z] = self.execution.memory.get_vector(i.addr as _)?;
-                let vec = [x.try_into()?, y.try_into()?, z.try_into()?];
-                self.execution.to_value(VmValue::Vector(vec))
+                let [x, y, z] = VectorField::FIELDS.map(|field| get(i.addr + field as u16));
+                Ok(Value::Vector(glam::Vec3::new(
+                    x?.try_into()?,
+                    y?.try_into()?,
+                    z?.try_into()?,
+                )))
             }
-            _ => {
-                let value = self.execution.memory.get(i.addr as _)?.into();
-                self.execution.to_value(value)
-            }
+            _ => scalar_to_value(get(i.addr)?, self.strings),
         })
     }
 }
@@ -491,8 +514,20 @@ impl<'a> FnCall<'a, dyn ErasedContext> {
     where
         T: Any,
     {
+        let FnCall {
+            context,
+            args,
+            strings,
+            functions,
+            reentry,
+        } = self;
+
         Some(FnCall {
-            execution: self.execution.downcast()?,
+            context: (context as &mut dyn Any).downcast_mut()?,
+            args,
+            strings,
+            functions,
+            reentry,
         })
     }
 }
@@ -507,17 +542,20 @@ where
         F: Into<FunctionRef>,
         A: QcParams,
     {
-        let def = self.execution.functions.get(function_ref)?;
+        let functions = self.functions;
+        let def = functions.get(function_ref)?;
         let function_def = def.as_qc().ok_or_else(|| {
             anyhow::format_err!("Function {:?} is not a QuakeC function", def.name)
         })?;
 
-        let strings = self.execution.string_table;
-        let scalars = self
-            .execution
-            .with_args(&def.name, args, |mut exec| exec.execute_def(function_def))?;
+        let scalars = self.reentry.call_qc(
+            self.context,
+            &def.name,
+            function_def,
+            &crate::CallArgs { params: args },
+        )?;
 
-        Ok(ReturnValue::new(scalars, strings))
+        Ok(ReturnValue::new(scalars, self.strings))
     }
 }
 
@@ -556,7 +594,7 @@ where
     }
 
     fn dyn_call(&self, context: FnCall) -> anyhow::Result<Value> {
-        let type_name = std::any::type_name_of_val(context.execution.context);
+        let type_name = std::any::type_name_of_val(&*context.context);
         match context.downcast() {
             Some(context) => Ok(self.call(context).map_err(|e| anyhow::format_err!("{e}"))?),
             None => bail!(

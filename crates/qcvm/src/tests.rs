@@ -2369,3 +2369,21 @@ fn real_progs_untyped_globals_convert() {
     eprintln!("Checked {} untyped globals", checked.len());
     assert!(errors.is_empty(), "{errors:#?}");
 }
+
+/// Selecting the JIT without the `jit` feature fails to load, rather than silently interpreting.
+#[cfg(not(feature = "jit"))]
+#[test]
+fn jit_backend_requires_the_feature() {
+    let progs = include_bytes!("../benches/fixtures/bench.dat");
+    let err = QcVm::load_with_options(
+        std::io::Cursor::new(&progs[..]),
+        &crate::BuiltinListDefs(&[]),
+        VmOptions {
+            backend: crate::Backend::Jit,
+            ..VmOptions::default()
+        },
+    )
+    .unwrap_err();
+
+    assert!(err.to_string().contains("`jit` feature"), "{err:#}");
+}
