@@ -40,7 +40,7 @@ impl<'a> QcCall<'a> {
     }
 
     /// The world, mutably. This can be used to call into QuakeC again (see
-    /// [`QcWorldExt`](crate::QcWorldExt)), though [`QcCall::call`] is simpler.
+    /// [`QcVmExt`](crate::QcVmExt)), though [`QcCall::call`] is simpler.
     pub fn world_mut(&mut self) -> &mut World {
         self.host.world_mut()
     }

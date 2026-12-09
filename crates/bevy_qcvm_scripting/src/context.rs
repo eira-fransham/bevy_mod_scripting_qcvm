@@ -66,7 +66,7 @@ impl HostCtx {
     }
 
     /// The world, mutably. This can be used to call into QuakeC again (see
-    /// [`QcWorldExt`](crate::QcWorldExt)).
+    /// [`QcVmExt`](crate::QcVmExt)).
     pub fn world_mut(&mut self) -> &mut World {
         // SAFETY: see `HostCtx::world`.
         unsafe { self.world.as_mut() }

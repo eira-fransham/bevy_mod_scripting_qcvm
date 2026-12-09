@@ -10,7 +10,7 @@ use bevy_math::Vec3;
 use bevy_qcvm_scripting::{
     MaybeRemoved, NamespaceBuilder, QcCall, QcEntity, QcFunction, QcLayout, QcOwnedBy, QcRest,
     QcStorage, QcStorageComponent, QcStr, QcString, QcVmConfig, QcVmInstance, QcVmLoaded,
-    QcWorldExt, QcWorldspawn, RemovedEntities, StorageResult, Value, load_vm,
+    QcVmExt, QcWorldspawn, RemovedEntities, StorageResult, Value, load_vm,
     qcvm::{self, BuiltinListDefs, Type, userdata::AddrError},
 };
 use parking_lot::Mutex;
@@ -212,7 +212,7 @@ fn register(world: &mut World) {
         .register("host_reenter", |call: &mut QcCall, x: f32| {
             let worldspawn = call.worldspawn();
             call.world_mut()
-                .qc(worldspawn)
+                .entity_mut(worldspawn)
                 .call_named::<f32>("double_it", (x,))
         })
         .register("ftos", |f: f32| f.to_string())
@@ -281,7 +281,7 @@ fn set_global(world: &mut World, worldspawn: Entity, name: &str, value: Value) {
 fn pure_builtins() {
     for backend in backends() {
         let (mut world, ws) = setup(backend, RemovedEntities::Error);
-        let mut qc = world.qc(ws);
+        let mut qc = world.entity_mut(ws);
         assert_eq!(qc.call_named::<f32>("test_add", ()).unwrap(), 5.);
         assert_eq!(
             qc.call_named::<Vec3>("test_double_vec", ()).unwrap(),
@@ -294,10 +294,10 @@ fn pure_builtins() {
 fn strings_are_borrowed_and_returned() {
     for backend in backends() {
         let (mut world, ws) = setup(backend, RemovedEntities::Error);
-        world.qc(ws).call_named::<()>("test_strings", ()).unwrap();
+        world.entity_mut(ws).call_named::<()>("test_strings", ()).unwrap();
         assert_eq!(world.resource::<Recorded>().0, ["hello", "4", ""]);
         assert_eq!(
-            world.qc(ws).call_named::<QcString>("test_concat", ()).unwrap(),
+            world.entity_mut(ws).call_named::<QcString>("test_concat", ()).unwrap(),
             QcString::from("abc")
         );
     }
@@ -308,7 +308,7 @@ fn rest_arguments_count_what_was_passed() {
     for backend in backends() {
         let (mut world, ws) = setup(backend, RemovedEntities::Error);
         assert_eq!(
-            world.qc(ws).call_named::<f32>("test_count_args", ()).unwrap(),
+            world.entity_mut(ws).call_named::<f32>("test_count_args", ()).unwrap(),
             3.
         );
     }
@@ -323,12 +323,12 @@ fn fields_and_host_globals_go_through_the_storage() {
         set_global(&mut world, ws, "self", Value::Entity(ent_ref));
         set_global(&mut world, ws, "time", Value::Float(100.));
 
-        let result = world.qc(ws).call_named::<f32>("test_fields", ()).unwrap();
+        let result = world.entity_mut(ws).call_named::<f32>("test_fields", ()).unwrap();
         assert_eq!(result, 10. + 5. + 100.);
 
         // The stores reached the storage.
         let health = world
-            .qc(ws)
+            .entity_mut(ws)
             .call_named::<f32>("health_of", (ent,))
             .unwrap();
         assert_eq!(health, 10.);
@@ -347,7 +347,7 @@ fn fields_and_host_globals_go_through_the_storage() {
 fn builtins_use_the_world() {
     for backend in backends() {
         let (mut world, ws) = setup(backend, RemovedEntities::Error);
-        assert_eq!(world.qc(ws).call_named::<f32>("test_spawn", ()).unwrap(), 5.);
+        assert_eq!(world.entity_mut(ws).call_named::<f32>("test_spawn", ()).unwrap(), 5.);
         let owned = world.get::<bevy_qcvm_scripting::QcVmEntities>(ws).unwrap();
         assert_eq!(owned.iter().count(), 1);
     }
@@ -357,12 +357,12 @@ fn builtins_use_the_world() {
 fn builtins_call_back_into_quakec() {
     for backend in backends() {
         let (mut world, ws) = setup(backend, RemovedEntities::Error);
-        world.qc(ws).call_named::<()>("test_callback", ()).unwrap();
-        assert_eq!(world.qc(ws).call_named::<f32>("get_last", ()).unwrap(), 7.);
+        world.entity_mut(ws).call_named::<()>("test_callback", ()).unwrap();
+        assert_eq!(world.entity_mut(ws).call_named::<f32>("get_last", ()).unwrap(), 7.);
 
         // Through the world, as engine code called from a builtin would.
         assert_eq!(
-            world.qc(ws).call_named::<f32>("test_reenter", (4.,)).unwrap(),
+            world.entity_mut(ws).call_named::<f32>("test_reenter", (4.,)).unwrap(),
             9.
         );
     }
@@ -374,7 +374,7 @@ fn removed_entities_read_as_zero() {
         let (mut world, ws) = setup(backend, RemovedEntities::Zero);
         // `entity_health` isn't run, `maybe_removed` is, and the field reads as zero.
         assert_eq!(
-            world.qc(ws).call_named::<f32>("test_removed", ()).unwrap(),
+            world.entity_mut(ws).call_named::<f32>("test_removed", ()).unwrap(),
             42.
         );
     }
@@ -384,7 +384,7 @@ fn removed_entities_read_as_zero() {
 fn removed_entities_are_errors_by_default() {
     for backend in backends() {
         let (mut world, ws) = setup(backend, RemovedEntities::Error);
-        assert!(world.qc(ws).call_named::<f32>("test_removed", ()).is_err());
+        assert!(world.entity_mut(ws).call_named::<f32>("test_removed", ()).is_err());
     }
 }
 
@@ -393,7 +393,7 @@ fn entities_of_other_vms_are_rejected() {
     for backend in backends() {
         let (mut world, ws) = setup(backend, RemovedEntities::Error);
         let error = world
-            .qc(ws)
+            .entity_mut(ws)
             .call_named::<Entity>("test_foreign", ())
             .unwrap_err();
         assert!(
@@ -410,7 +410,7 @@ fn state_goes_to_the_storage() {
         let ent = world.spawn((QcEntity, QcOwnedBy(ws))).id();
         let ent_ref = world.get::<QcVmInstance>(ws).unwrap().entity_ref(ent);
         set_global(&mut world, ws, "self", Value::Entity(ent_ref));
-        world.qc(ws).call_named::<()>("frame1", ()).unwrap();
+        world.entity_mut(ws).call_named::<()>("frame1", ()).unwrap();
 
         let frame2 = world
             .get::<QcVmInstance>(ws)
@@ -431,9 +431,9 @@ fn functions_are_values() {
             double_it.name(instance.vm()),
             Some(QcString::from("double_it"))
         );
-        assert_eq!(world.qc(ws).call::<f32>(double_it, (21.,)).unwrap(), 42.);
-        assert!(world.qc(ws).try_call_named::<f32>("missing", ()).unwrap().is_none());
-        assert!(world.qc(ws).call_named::<f32>("missing", ()).is_err());
+        assert_eq!(world.entity_mut(ws).call::<f32>(double_it, (21.,)).unwrap(), 42.);
+        assert!(world.entity_mut(ws).try_call_named::<f32>("missing", ()).unwrap().is_none());
+        assert!(world.entity_mut(ws).call_named::<f32>("missing", ()).is_err());
     }
 }
 
@@ -448,7 +448,7 @@ fn reloading_replaces_the_vm() {
         assert!(!std::ptr::eq(before.vm(), after.vm()));
         assert_eq!(world.resource::<Loads>().0, 2);
         assert_eq!(*storage(&world, ws).binds.lock(), 2, "the storage is bound again");
-        assert_eq!(world.qc(ws).call_named::<f32>("test_add", ()).unwrap(), 5.);
+        assert_eq!(world.entity_mut(ws).call_named::<f32>("test_add", ()).unwrap(), 5.);
     }
 }
 
@@ -457,10 +457,10 @@ fn namespaces_are_separate() {
     for backend in backends() {
         let (mut world, ws) = setup(backend, RemovedEntities::Error);
         let other = spawn_vm::<OtherNs>(&mut world, backend, RemovedEntities::Error);
-        assert_eq!(world.qc(ws).call_named::<f32>("test_add", ()).unwrap(), 5.);
-        assert_eq!(world.qc(other).call_named::<f32>("test_add", ()).unwrap(), 6.);
+        assert_eq!(world.entity_mut(ws).call_named::<f32>("test_add", ()).unwrap(), 5.);
+        assert_eq!(world.entity_mut(other).call_named::<f32>("test_add", ()).unwrap(), 6.);
         // `OtherNs` has no `ftos`.
-        assert!(world.qc(other).call_named::<()>("test_strings", ()).is_err());
+        assert!(world.entity_mut(other).call_named::<()>("test_strings", ()).is_err());
     }
 }
 
@@ -497,7 +497,7 @@ fn vms_load_from_assets() {
     app.update();
     assert_eq!(app.world().resource::<Loads>().0, 1);
     assert_eq!(
-        app.world_mut().qc(ws).call_named::<f32>("test_add", ()).unwrap(),
+        app.world_mut().entity_mut(ws).call_named::<f32>("test_add", ()).unwrap(),
         5.
     );
 

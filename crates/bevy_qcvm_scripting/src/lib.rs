@@ -15,7 +15,7 @@
 //!
 //! Builtins are typed Rust functions, registered with [`NamespaceBuilder`]. Their arguments are
 //! read straight from the VM (see [`FromQcArg`]), and those that need the world take a
-//! [`QcCall`]. Call into QuakeC with [`QcWorldExt::qc`].
+//! [`QcCall`]. Call into QuakeC through the worldspawn's `EntityWorldMut`, with [`QcVmExt`].
 //!
 //! Unlike `bevy_mod_scripting_qcvm`, nothing goes through `bevy_mod_scripting`: there's no
 //! reflection or `ScriptValue` conversion on the way into or out of QuakeC, and fields and
@@ -35,7 +35,7 @@ mod plugin;
 mod storage;
 mod values;
 mod vm;
-mod world_ext;
+mod vm_ext;
 
 pub use qcvm;
 pub use qcvm::{QcString, Value};
@@ -56,5 +56,5 @@ pub use crate::{
         QcStr,
     },
     vm::{QcVmInstance, QcVmLoadError, QcVmLoaded, load_vm},
-    world_ext::{QcVmMut, QcWorldExt},
+    vm_ext::QcVmExt,
 };

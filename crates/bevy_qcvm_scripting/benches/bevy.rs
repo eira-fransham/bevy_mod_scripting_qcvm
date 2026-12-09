@@ -9,7 +9,7 @@ use std::{hint::black_box, num::NonZero, sync::Arc};
 use bevy_ecs::{component::Component, entity::Entity, resource::Resource, world::World};
 use bevy_qcvm_scripting::{
     NamespaceBuilder, QcEntity, QcLayout, QcOwnedBy, QcStorage, QcStorageComponent, QcString,
-    QcVmConfig, QcWorldExt, QcWorldspawn, StorageResult, Value, load_vm,
+    QcVmConfig, QcVmExt, QcWorldspawn, StorageResult, Value, load_vm,
     qcvm::{self, BuiltinListDefs, Type, userdata::AddrError},
 };
 use criterion::{Criterion, criterion_group, criterion_main};
@@ -162,19 +162,19 @@ fn benches(c: &mut Criterion) {
 
     for (suffix, backend) in backends {
         let (mut world, worldspawn) = setup(backend);
-        let instance = world.qc(worldspawn).instance().unwrap();
+        let instance = world.entity_mut(worldspawn).qc_instance().unwrap();
         let think = instance.function("bench_think").unwrap();
         let fib = instance.function("fib").unwrap();
         let tiny = instance.function("tiny").unwrap();
 
         c.bench_function(&format!("monomorphic think{suffix}"), |b| {
-            b.iter(|| world.qc(worldspawn).call::<()>(think.clone(), ()).unwrap())
+            b.iter(|| world.entity_mut(worldspawn).call::<()>(think.clone(), ()).unwrap())
         });
 
         c.bench_function(&format!("monomorphic fib(15){suffix}"), |b| {
             b.iter(|| {
                 world
-                    .qc(worldspawn)
+                    .entity_mut(worldspawn)
                     .call::<f32>(fib.clone(), (black_box(15.),))
                     .unwrap()
             })
@@ -183,7 +183,7 @@ fn benches(c: &mut Criterion) {
         c.bench_function(&format!("monomorphic 72 tiny runs{suffix}"), |b| {
             b.iter(|| {
                 for _ in 0..72 {
-                    black_box(world.qc(worldspawn).call::<f32>(tiny.clone(), ()).unwrap());
+                    black_box(world.entity_mut(worldspawn).call::<f32>(tiny.clone(), ()).unwrap());
                 }
             })
         });
@@ -192,7 +192,7 @@ fn benches(c: &mut Criterion) {
         c.bench_function(&format!("monomorphic 72 tiny calls by name{suffix}"), |b| {
             b.iter(|| {
                 for _ in 0..72 {
-                    black_box(world.qc(worldspawn).call_named::<f32>("tiny", ()).unwrap());
+                    black_box(world.entity_mut(worldspawn).call_named::<f32>("tiny", ()).unwrap());
                 }
             })
         });
