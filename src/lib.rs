@@ -40,7 +40,6 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     fmt,
-    hash::{DefaultHasher, Hash as _, Hasher as _},
     num::NonZero,
     sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak},
 };
@@ -48,12 +47,11 @@ use std::{
 use bevy_ecs::{
     component::{Component, ComponentId},
     entity::Entity,
-    resource::Resource,
     storage::SparseSetIndex as _,
     world::World,
     world::WorldId,
 };
-use bevy_log::{debug, error, warn};
+use bevy_log::{debug, warn};
 use bevy_math::Vec3;
 use bevy_mod_scripting_asset::Language;
 use bevy_mod_scripting_bindings::{
@@ -79,6 +77,12 @@ use qcvm::{
 pub use qcvm;
 
 pub use qcvm::QcString;
+
+pub use bevy_qcvm_scripting::{
+    QcCompileCache, QcEntity, QcField, QcOwnedBy, QcVmEntities, QcWorldspawn, RemovedEntities,
+    vm_root,
+};
+use bevy_qcvm_scripting::prepare_vm;
 
 /// A function converting an arbitrary `PartialReflect` to a QuakeC value
 pub type ReflectToValue = fn(&dyn PartialReflect) -> Result<qcvm::Value, InteropError>;
@@ -139,21 +143,6 @@ pub struct QcVmConfig {
     /// What happens when QuakeC uses an entity that no longer exists. The default is strict; see
     /// [`RemovedEntities`].
     pub removed_entities: RemovedEntities,
-}
-
-/// What happens when QuakeC uses an entity that no longer exists (e.g. one that it removed, which
-/// it still has in a field or global). See [`QcVmConfig::removed_entities`].
-///
-/// Entities that belong to another VM are always an error, whatever this is.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum RemovedEntities {
-    /// Using a removed entity is an error.
-    #[default]
-    Error,
-    /// Quake's behavior, where removed entities stay valid (their edicts are only freed): their
-    /// fields read as zero, writes to them are dropped, and builtins that are passed one warn and
-    /// return zero without running (unless they take it as a [`MaybeRemoved`]).
-    Zero,
 }
 
 impl fmt::Debug for QcVmConfig {
@@ -230,24 +219,6 @@ impl QcFunction {
     /// Whether this is the null function.
     pub fn is_null(&self) -> bool {
         self.0 == 0
-    }
-}
-
-/// A reference to an entity field (QuakeC's `.float` etc.), by its offset (see
-/// [`qcvm::FieldRef`]). This is e.g. the field argument of Quake's `find`.
-#[derive(Reflect, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[reflect(Clone, Debug, PartialEq, Hash, Default)]
-pub struct QcField(pub u16);
-
-impl From<QcField> for qcvm::FieldRef {
-    fn from(value: QcField) -> Self {
-        Self { offset: value.0 }
-    }
-}
-
-impl From<qcvm::FieldRef> for QcField {
-    fn from(value: qcvm::FieldRef) -> Self {
-        Self(value.offset)
     }
 }
 
@@ -498,47 +469,6 @@ impl BevyScriptContext {
         erased
             .map(|bits| Entity::from_bits(bits.get()))
             .unwrap_or(self.context.worldspawn)
-    }
-}
-
-/// Marker component for individual entities controlled by QC
-#[derive(Component, Reflect, Default)]
-pub struct QcEntity;
-
-/// Marker component for the worldspawn entity of a QuakeC VM, where globals will be stored.
-///
-/// Worldspawn is the root of its VM: every other entity of the VM is [`QcOwnedBy`] it.
-#[derive(Component, Reflect, Default)]
-pub struct QcWorldspawn;
-
-/// The QuakeC VM that an entity belongs to, by its worldspawn.
-///
-/// Every [`QcEntity`] other than worldspawn itself must have this, and QuakeC can only access
-/// entities that belong to its own VM. Despawning a worldspawn despawns every entity that it owns.
-#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Eq)]
-#[relationship(relationship_target = QcVmEntities)]
-pub struct QcOwnedBy(pub Entity);
-
-/// The entities owned by a QuakeC VM's worldspawn (see [`QcOwnedBy`]).
-#[derive(Component, Debug, Default)]
-#[relationship_target(relationship = QcOwnedBy, linked_spawn)]
-pub struct QcVmEntities(Vec<Entity>);
-
-impl QcVmEntities {
-    /// The entities owned by the VM, in no particular order.
-    pub fn iter(&self) -> impl Iterator<Item = Entity> + '_ {
-        self.0.iter().copied()
-    }
-}
-
-/// The worldspawn of the QuakeC VM that `entity` belongs to: `entity` itself for worldspawns, and
-/// the target of [`QcOwnedBy`] for other entities. Entities that don't belong to a VM return `None`.
-pub fn vm_root(world: &World, entity: Entity) -> Option<Entity> {
-    let entity_ref = world.get_entity(entity).ok()?;
-    if entity_ref.contains::<QcWorldspawn>() {
-        Some(entity)
-    } else {
-        entity_ref.get::<QcOwnedBy>().map(|owner| owner.0)
     }
 }
 
@@ -1757,149 +1687,14 @@ impl fmt::Debug for QcVmContext {
     }
 }
 
-/// The code that the JIT backend (see [`qcvm::Backend::Jit`]) compiled recently loaded
-/// `progs.dat`s to, so that loading one again (e.g. when changing level) doesn't compile it again.
-///
-/// [`QcScriptingPlugin`] adds this resource with [`QcCompileCache::DEFAULT_CAPACITY`]; insert one
-/// before adding the plugin, or call [`QcCompileCache::set_capacity`], to keep more or fewer.
-/// When it's full, the code that was used least recently is dropped, which frees it once no VM is
-/// running it. VMs that use the interpreter never add anything to it.
-///
-/// Entries are found by the contents of the `progs.dat`, and code is only reused for a VM that it
-/// was compiled for (see [`qcvm::QcVm::prepare_with`]): a VM with e.g. different options or host
-/// globals compiles its own code (which then replaces the cached code).
-#[derive(Resource, Clone)]
-pub struct QcCompileCache(Arc<parking_lot::Mutex<CompileCacheInner>>);
-
-struct CompileCacheInner {
-    capacity: usize,
-    /// By the hash of the `progs.dat` (see [`QcCompileCache::key`]), most recently used first.
-    entries: VecDeque<(u64, qcvm::CompiledProgs)>,
-}
-
-impl Default for QcCompileCache {
-    fn default() -> Self {
-        Self::new(Self::DEFAULT_CAPACITY)
-    }
-}
-
-impl fmt::Debug for QcCompileCache {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let inner = self.0.lock();
-        f.debug_struct("QcCompileCache")
-            .field("capacity", &inner.capacity)
-            .field("len", &inner.entries.len())
-            .finish()
-    }
-}
-
-impl QcCompileCache {
-    /// The number of `progs.dat`s that are cached by default, which is enough for e.g. a server's
-    /// `progs.dat` and a client's `csprogs.dat`.
-    pub const DEFAULT_CAPACITY: usize = 4;
-
-    /// A cache that keeps the code of up to `capacity` `progs.dat`s. With a capacity of 0, nothing
-    /// is cached.
-    pub fn new(capacity: usize) -> Self {
-        Self(Arc::new(parking_lot::Mutex::new(CompileCacheInner {
-            capacity,
-            entries: VecDeque::new(),
-        })))
-    }
-
-    /// The number of `progs.dat`s whose code is kept.
-    pub fn capacity(&self) -> usize {
-        self.0.lock().capacity
-    }
-
-    /// Sets the number of `progs.dat`s whose code is kept, dropping the least recently used code
-    /// if there's more than that.
-    pub fn set_capacity(&self, capacity: usize) {
-        let mut inner = self.0.lock();
-        inner.capacity = capacity;
-        inner.entries.truncate(capacity);
-    }
-
-    /// The number of `progs.dat`s whose code is cached.
-    pub fn len(&self) -> usize {
-        self.0.lock().entries.len()
-    }
-
-    /// Whether no code is cached.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Drops all of the cached code.
-    pub fn clear(&self) {
-        self.0.lock().entries.clear();
-    }
-
-    /// The key of a `progs.dat` with the contents `progs`. Collisions only mean that the code
-    /// isn't reused, as [`qcvm::QcVm::prepare_with`] checks it.
-    fn key(progs: &[u8]) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        progs.hash(&mut hasher);
-        hasher.finish()
-    }
-
-    /// The code cached for `key`, which is now the most recently used.
-    fn get(&self, key: u64) -> Option<qcvm::CompiledProgs> {
-        let mut inner = self.0.lock();
-        let index = inner.entries.iter().position(|(k, _)| *k == key)?;
-        let entry = inner.entries.remove(index)?;
-        let code = entry.1.clone();
-        inner.entries.push_front(entry);
-        Some(code)
-    }
-
-    /// Caches `code` for `key`, replacing any code that is cached for it.
-    fn insert(&self, key: u64, code: qcvm::CompiledProgs) {
-        let mut inner = self.0.lock();
-        inner.entries.retain(|(k, _)| *k != key);
-        if inner.capacity > 0 {
-            inner.entries.push_front((key, code));
-            let capacity = inner.capacity;
-            inner.entries.truncate(capacity);
-        }
-    }
-
-    /// The cache of the world of the current thread's script context, if it has one.
-    fn current() -> Option<Self> {
-        thread_context()
-            .ok()?
-            .world
-            .with_world_access(|world| world.get_resource::<Self>().cloned())
-            .ok()
-            .flatten()
-    }
-}
-
-/// Prepares `vm` to run (e.g. compiling it, for the JIT backend) once its host globals are known.
-/// A failure is only logged here: every call into the VM returns the same error.
-///
-/// With a cache and the key of the `progs.dat`, cached code is reused if it can be, and the VM's
-/// code is cached. Returns whether cached code was reused.
-fn prepare_vm(vm: &qcvm::QcVm, cache: Option<(&QcCompileCache, u64)>) -> bool {
-    let result = match cache.and_then(|(cache, key)| cache.get(key)) {
-        Some(code) => vm.prepare_with(&code),
-        None => vm.prepare().map(|()| false),
-    };
-    let reused = match result {
-        Ok(reused) => reused,
-        Err(e) => {
-            error!("Failed to prepare QuakeC VM: {e:#}");
-            return false;
-        }
-    };
-
-    if reused {
-        debug!("Reusing compiled QuakeC code");
-    }
-    if let (Some((cache, key)), Some(code)) = (cache, vm.compiled()) {
-        cache.insert(key, code);
-    }
-    reused
+/// The [`QcCompileCache`] of the world of the current thread's script context, if it has one.
+fn current_compile_cache() -> Option<QcCompileCache> {
+    thread_context()
+        .ok()?
+        .world
+        .with_world_access(|world| world.get_resource::<QcCompileCache>().cloned())
+        .ok()
+        .flatten()
 }
 
 impl QcVmContext {
@@ -2355,7 +2150,7 @@ impl IntoScriptPluginParams for QcScriptingPlugin {
                 vm_config.options.clone(),
             )
             .map_err(qc_interop_error)?;
-            let cache = QcCompileCache::current();
+            let cache = current_compile_cache();
             let cache = cache
                 .as_ref()
                 .map(|cache| (cache, QcCompileCache::key(content)));
@@ -2394,7 +2189,7 @@ impl IntoScriptPluginParams for QcScriptingPlugin {
             .map_err(qc_interop_error)?;
             // Every clone of the context (including the ones held by function values) shares the
             // VM, so they all see the new one.
-            let cache = QcCompileCache::current();
+            let cache = current_compile_cache();
             let cache = cache
                 .as_ref()
                 .map(|cache| (cache, QcCompileCache::key(content)));
@@ -2583,15 +2378,7 @@ mod tests {
         };
         vm.prepare().unwrap();
         let code = vm.compiled().unwrap();
-        let keys = |cache: &QcCompileCache| {
-            cache
-                .0
-                .lock()
-                .entries
-                .iter()
-                .map(|(key, _)| *key)
-                .collect::<Vec<_>>()
-        };
+        let keys = QcCompileCache::keys;
 
         let cache = QcCompileCache::new(2);
         cache.insert(1, code.clone());

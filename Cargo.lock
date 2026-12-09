@@ -640,6 +640,7 @@ dependencies = [
  "bevy_mod_scripting_script",
  "bevy_mod_scripting_world",
  "bevy_platform",
+ "bevy_qcvm_scripting",
  "bevy_reflect",
  "criterion",
  "hashbrown 0.16.1",
@@ -705,6 +706,24 @@ name = "bevy_ptr"
 version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "845b9f43ea7e4be1a19b93673325d47c091df8e3a57a2cd30dd003d0972796be"
+
+[[package]]
+name = "bevy_qcvm_scripting"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "bevy_app",
+ "bevy_asset",
+ "bevy_ecs",
+ "bevy_log",
+ "bevy_math",
+ "bevy_reflect",
+ "criterion",
+ "hashbrown 0.16.1",
+ "parking_lot",
+ "qcvm",
+ "qcvm-defs-quake1",
+]
 
 [[package]]
 name = "bevy_reflect"

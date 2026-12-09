@@ -1,0 +1,35 @@
+[package]
+name = "bevy_qcvm_scripting"
+version.workspace = true
+edition = "2024"
+description = "QuakeC scripting for Bevy, hosting qcvm directly with typed builtins"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+hashbrown.workspace = true
+parking_lot.workspace = true
+
+qcvm = { workspace = true, features = ["reflect"] }
+
+bevy_app = "0.20"
+bevy_asset = "0.20"
+bevy_ecs = "0.20"
+bevy_log = "0.20"
+bevy_math = "0.20"
+bevy_reflect = "0.20"
+
+[features]
+default = []
+# Enables `qcvm`'s Cranelift JIT backend, selected with `qcvm::Backend::Jit`.
+jit = ["qcvm/jit"]
+
+[dev-dependencies]
+criterion = "0.8"
+qcvm-defs-quake1 = { path = "../qcvm-defs-quake1" }
+
+[[bench]]
+name = "bevy"
+harness = false

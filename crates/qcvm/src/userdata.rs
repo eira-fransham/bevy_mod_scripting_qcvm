@@ -519,6 +519,12 @@ impl<'a, T: ?Sized> FnCall<'a, T> {
         }
     }
 
+    /// The user-provided context, for as long as this call. The arguments can still be read with
+    /// [`BuiltinArgs`] from [`FnCall::args`], taken before this.
+    pub fn into_context(self) -> &'a mut T {
+        self.context
+    }
+
     /// Splits this into its arguments and the rest of the call, so that arguments borrowed from
     /// the VM (e.g. with [`BuiltinArgs::string_bytes`]) can be held while the context is used.
     pub fn split(self) -> (BuiltinArgs<'a>, Self) {
