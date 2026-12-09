@@ -1,6 +1,6 @@
 //! The host side of a call into QuakeC.
 
-use std::{any::Any, cell::RefCell, num::NonZero, sync::Arc};
+use std::{any::Any, cell::RefCell, sync::Arc};
 
 use bevy_ecs::{entity::Entity, world::World};
 use qcvm::{
@@ -152,19 +152,11 @@ impl<'w> HostCtx<'w> {
 
 impl QcVmShared {
     pub(crate) fn entity(&self, entity: EntityRef) -> Entity {
-        entity
-            .map(|bits| Entity::from_bits(bits.get()))
-            .unwrap_or(self.worldspawn)
+        self.layout.entity(entity)
     }
 
     pub(crate) fn entity_ref(&self, entity: Entity) -> EntityRef {
-        if entity == self.worldspawn {
-            None
-        } else {
-            Some(NonZero::new(entity.to_bits()).expect(
-                "entities with all-zero bits can't be passed to QuakeC, as that is `world`",
-            ))
-        }
+        self.layout.entity_ref(entity)
     }
 }
 

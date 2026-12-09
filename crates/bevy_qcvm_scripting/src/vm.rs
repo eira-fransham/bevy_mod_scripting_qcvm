@@ -92,6 +92,16 @@ impl QcVmInstance {
         self.0.by_name.get(name).copied().map(QcFunction::from)
     }
 
+    /// The definition of the global called `name` in the `progs.dat`, if it's stored in the VM
+    /// rather than by the host (i.e. the defs don't cover it). These are globals that the
+    /// `progs.dat` defines for itself, including engine extension globals.
+    pub fn vm_global_def(&self, name: &str) -> Option<&qcvm::GlobalDef> {
+        self.vm().global_defs().iter().find(|def| {
+            def.name.as_bytes() == Some(name.as_bytes())
+                && self.defs().global(def.offset, qcvm::Type::AnyScalar).is_none()
+        })
+    }
+
     /// The entity that a QuakeC entity reference refers to (worldspawn for `world`).
     pub fn entity(&self, entity: qcvm::EntityRef) -> Entity {
         self.0.entity(entity)
@@ -180,7 +190,7 @@ fn load_vm_from(
     let mut options = config.options.clone();
     options.cache_builtins = true;
     let mut vm = QcVm::load_with_options(Cursor::new(bytes), &*config.defs, options)?;
-    let layout = QcLayout::new(&mut vm, &*config.defs, config.host_globals);
+    let layout = QcLayout::new(&mut vm, &*config.defs, config.host_globals, worldspawn);
     prepare_vm(
         &vm,
         cache

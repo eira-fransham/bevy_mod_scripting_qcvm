@@ -3,7 +3,7 @@
 use std::{any::Any, fmt, sync::Arc};
 
 use bevy_ecs::{component::Component, entity::Entity, world::World};
-use qcvm::{QcDefs, Type, Value, VectorField, userdata::AddrError};
+use qcvm::{EntityRef, QcDefs, Type, Value, VectorField, userdata::AddrError};
 
 use crate::QcFunction;
 
@@ -123,7 +123,7 @@ pub struct HostGlobal {
 type ByOffset = Box<[[Option<LayoutEntry>; 2]]>;
 
 /// The fields and globals of a `progs.dat`, by offset, for [`QcStorage::bind`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct QcLayout {
     /// By offset: as accessed as a scalar, and as a vector.
     fields: ByOffset,
@@ -131,6 +131,7 @@ pub struct QcLayout {
     field_defs: Vec<LayoutEntry>,
     global_defs: Vec<LayoutEntry>,
     host_globals: Vec<HostGlobal>,
+    worldspawn: Entity,
 }
 
 /// Lays out `defs` by offset.
@@ -187,8 +188,13 @@ fn layout<'a>(
 
 impl QcLayout {
     /// The layout of `vm`, compiled against `defs`, with the host also storing the globals named
-    /// `host_globals` (which are marked as host globals in `vm`).
-    pub(crate) fn new(vm: &mut qcvm::QcVm, defs: &dyn QcDefs, host_globals: &[&str]) -> Self {
+    /// `host_globals` (which are marked as host globals in `vm`), for the VM on `worldspawn`.
+    pub(crate) fn new(
+        vm: &mut qcvm::QcVm,
+        defs: &dyn QcDefs,
+        host_globals: &[&str],
+        worldspawn: Entity,
+    ) -> Self {
         let (fields, field_defs) = layout(
             vm.field_defs()
                 .iter()
@@ -232,6 +238,32 @@ impl QcLayout {
             field_defs,
             global_defs,
             host_globals: out_host_globals,
+            worldspawn,
+        }
+    }
+
+    /// The worldspawn of the VM, which QuakeC calls `world`.
+    pub fn worldspawn(&self) -> Entity {
+        self.worldspawn
+    }
+
+    /// The entity that a QuakeC entity reference refers to (worldspawn for `world`), e.g. to
+    /// store an entity value from [`QcStorage::set_field`].
+    pub fn entity(&self, entity: EntityRef) -> Entity {
+        entity
+            .map(|bits| Entity::from_bits(bits.get()))
+            .unwrap_or(self.worldspawn)
+    }
+
+    /// The QuakeC entity reference to `entity` (`world` for worldspawn), e.g. to return an entity
+    /// value from [`QcStorage::get_field`].
+    pub fn entity_ref(&self, entity: Entity) -> EntityRef {
+        if entity == self.worldspawn {
+            None
+        } else {
+            Some(std::num::NonZero::new(entity.to_bits()).expect(
+                "entities with all-zero bits can't be passed to QuakeC, as that is `world`",
+            ))
         }
     }
 
