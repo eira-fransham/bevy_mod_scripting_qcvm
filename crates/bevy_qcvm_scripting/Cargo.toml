@@ -1,6 +1,6 @@
 [package]
 name = "bevy_qcvm_scripting"
-version.workspace = true
+version = "0.1.0"
 edition = "2024"
 description = "QuakeC scripting for Bevy, hosting qcvm directly with typed builtins"
 authors.workspace = true
