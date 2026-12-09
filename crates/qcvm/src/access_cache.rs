@@ -12,7 +12,10 @@
 //!
 //! [`VmOptions::cache_host_access`]: crate::VmOptions::cache_host_access
 
-use std::{any::Any, cell::RefCell, sync::Arc};
+use std::{
+    cell::{Ref, RefCell},
+    sync::Arc,
+};
 
 use glam::Vec3;
 
@@ -115,7 +118,7 @@ pub(crate) fn with_access_cache<O>(
     }
 
     let mut cache = CachingContext {
-        inner: context,
+        inner: RefCell::new(context),
         maps: RefCell::new(POOL.with_borrow_mut(Vec::pop).unwrap_or_default()),
         entity_def: entity_def.clone(),
     };
@@ -142,41 +145,29 @@ pub(crate) fn with_access_cache<O>(
 pub(crate) fn host_context(
     context: &mut dyn ErasedContext,
 ) -> anyhow::Result<&mut dyn ErasedContext> {
-    if !(&*context as &dyn Any).is::<CachingContext>() {
+    if !context.dyn_is_access_cache() {
         return Ok(context);
     }
-
-    let cache = (context as &mut dyn Any)
-        .downcast_mut::<CachingContext>()
-        .expect("checked above");
-    cache.flush()?;
-    Ok(cache.inner_mut())
+    context.dyn_flush_access_cache()
 }
 
 /// A context that caches the fields and globals of the context it wraps, see the module
 /// documentation.
-pub(crate) struct CachingContext {
-    /// The host's context.
-    ///
-    /// This is a pointer rather than a reference so that `CachingContext` is `'static`, as
-    /// [`ErasedContext`] requires. It is only created by [`with_access_cache`], which borrows the
-    /// host's context mutably for as long as the `CachingContext` lives, and only ever lends it
-    /// out by reference. So this is always valid, and nothing else uses the host's context while
-    /// this does.
-    inner: *mut dyn ErasedContext,
+pub(crate) struct CachingContext<'a> {
+    /// The host's context. This is in a `RefCell` because reads (which take `&self`) may first
+    /// have to flush stores to the host.
+    inner: RefCell<&'a mut dyn ErasedContext>,
     maps: RefCell<Maps>,
     entity_def: EntityTypeDef,
 }
 
-impl CachingContext {
-    fn inner(&self) -> &dyn ErasedContext {
-        // SAFETY: see `CachingContext::inner`.
-        unsafe { &*self.inner }
+impl<'a> CachingContext<'a> {
+    fn inner(&self) -> Ref<'_, &'a mut dyn ErasedContext> {
+        self.inner.borrow()
     }
 
     fn inner_mut(&mut self) -> &mut dyn ErasedContext {
-        // SAFETY: see `CachingContext::inner`.
-        unsafe { &mut *self.inner }
+        *self.inner.get_mut()
     }
 
     /// Gives every dirty entry to the host, then empties the cache.
@@ -259,10 +250,9 @@ impl CachingContext {
                     _ => continue,
                 }
             };
-            // SAFETY: see `CachingContext::inner`. The host's context is only used here, and
-            // nothing else of `self` is borrowed while it runs.
-            let inner = unsafe { &mut *self.inner };
-            inner.dyn_entity_set(entity, offset, value, &self.entity_def)?;
+            self.inner
+                .borrow_mut()
+                .dyn_entity_set(entity, offset, value, &self.entity_def)?;
         }
         Ok(())
     }
@@ -280,9 +270,7 @@ impl CachingContext {
                     _ => continue,
                 }
             };
-            // SAFETY: as in `CachingContext::flush_fields`.
-            let inner = unsafe { &mut *self.inner };
-            inner.dyn_set_global(addr, value)?;
+            self.inner.borrow_mut().dyn_set_global(addr, value)?;
         }
         Ok(())
     }
@@ -350,9 +338,18 @@ fn is_global_of(value: &Value, ty: Type) -> bool {
     }
 }
 
-impl ErasedContext for CachingContext {
+impl ErasedContext for CachingContext<'_> {
     fn dyn_builtin(&self, def: &BuiltinDef) -> anyhow::Result<Arc<dyn ErasedFunction>> {
         self.inner().dyn_builtin(def)
+    }
+
+    fn dyn_is_access_cache(&self) -> bool {
+        true
+    }
+
+    fn dyn_flush_access_cache(&mut self) -> anyhow::Result<&mut dyn ErasedContext> {
+        self.flush()?;
+        Ok(self.inner_mut())
     }
 
     fn dyn_state(&mut self, frame: f32, think_fn: Value) -> anyhow::Result<()> {

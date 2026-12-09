@@ -15,16 +15,16 @@ use crate::{HostCtx, QcField, QcFunction, context::SkipBuiltin};
 /// [`FromQcArg::NEEDS_HOST`] and [`IntoQcValue::NEEDS_HOST`]).
 #[derive(Clone, Copy)]
 pub struct ArgContext<'a> {
-    host: Option<&'a HostCtx>,
+    host: Option<&'a HostCtx<'a>>,
 }
 
 impl<'a> ArgContext<'a> {
-    pub(crate) fn new(host: Option<&'a HostCtx>) -> Self {
+    pub(crate) fn new(host: Option<&'a HostCtx<'a>>) -> Self {
         Self { host }
     }
 
     /// The host's context, which is only available to conversions that need it.
-    pub fn host(&self) -> anyhow::Result<&'a HostCtx> {
+    pub fn host(&self) -> anyhow::Result<&'a HostCtx<'a>> {
         self.host.ok_or_else(|| {
             anyhow::format_err!("This conversion needs the host, but its `NEEDS_HOST` is false")
         })
@@ -68,7 +68,7 @@ pub trait IntoQcValue {
 /// Types that the return value of a QuakeC function can be read as.
 pub trait FromQcReturn: Sized {
     /// Reads `value`, returned by QuakeC running with `host`.
-    fn from_return(value: &ReturnValue<'_>, host: &HostCtx) -> anyhow::Result<Self>;
+    fn from_return(value: &ReturnValue<'_>, host: &HostCtx<'_>) -> anyhow::Result<Self>;
 }
 
 /// The arguments of a call into QuakeC: tuples of up to [`MAX_ARGS`] [`IntoQcValue`]s, or
@@ -232,14 +232,14 @@ impl IntoQcValue for MaybeRemoved {
 }
 
 impl FromQcReturn for Entity {
-    fn from_return(value: &ReturnValue<'_>, host: &HostCtx) -> anyhow::Result<Self> {
+    fn from_return(value: &ReturnValue<'_>, host: &HostCtx<'_>) -> anyhow::Result<Self> {
         Ok(host.entity(value.entity()?))
     }
 }
 
 /// `world` is `None`.
 impl FromQcReturn for Option<Entity> {
-    fn from_return(value: &ReturnValue<'_>, host: &HostCtx) -> anyhow::Result<Self> {
+    fn from_return(value: &ReturnValue<'_>, host: &HostCtx<'_>) -> anyhow::Result<Self> {
         Ok(value.entity()?.map(|bits| host.entity(Some(bits))))
     }
 }
@@ -455,7 +455,7 @@ macro_rules! simple_return {
     ($($ty:ty => |$value:ident| $read:expr;)*) => {
         $(
             impl FromQcReturn for $ty {
-                fn from_return($value: &ReturnValue<'_>, _: &HostCtx) -> anyhow::Result<Self> {
+                fn from_return($value: &ReturnValue<'_>, _: &HostCtx<'_>) -> anyhow::Result<Self> {
                     $read
                 }
             }

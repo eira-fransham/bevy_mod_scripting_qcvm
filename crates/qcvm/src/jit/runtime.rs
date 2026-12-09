@@ -113,7 +113,7 @@ pub(crate) struct JitCtx<'a> {
     state: &'a Inner,
     /// The host's context. Only one `JitCtx` uses it at a time: a builtin that calls back into
     /// QuakeC passes its own (reborrowed) context to a new `JitCtx` (see [`JitReentry`]).
-    context: *mut dyn ErasedContext,
+    context: *mut (dyn ErasedContext + 'a),
     /// The current depth of nested QuakeC calls, shared with nested contexts like the
     /// interpreter's `Limits::depth`.
     depth: &'a Cell<usize>,
@@ -260,13 +260,16 @@ impl<'a> JitCtx<'a> {
         };
         let value: VmValue = context
             .and_then(|context| {
-                builtin.dyn_call(FnCall {
-                    context,
-                    args: &RawArgs(params),
-                    strings: &self.progs.string_table,
-                    functions: &self.progs.functions,
-                    reentry: &mut reentry,
-                })
+                crate::userdata::call_builtin(
+                    builtin,
+                    FnCall {
+                        context,
+                        args: &RawArgs(params),
+                        strings: &self.progs.string_table,
+                        functions: &self.progs.functions,
+                        reentry: &mut reentry,
+                    },
+                )
             })
             .with_context(|| format!("in builtin {name}"))?
             .into();

@@ -109,12 +109,23 @@ impl QcVmInstance {
         function: &QcFunction,
         args: impl IntoQcArgs,
     ) -> anyhow::Result<R> {
+        self.0.call(world, function, args)
+    }
+}
+
+impl QcVmShared {
+    /// See [`QcVmInstance::call`].
+    pub(crate) fn call<R: FromQcReturn>(
+        self: &Arc<Self>,
+        world: &mut World,
+        function: &QcFunction,
+        args: impl IntoQcArgs,
+    ) -> anyhow::Result<R> {
         HostCtx::scope(world, self, |host| {
-            let args = args.into_qc_args(&ArgContext::new(Some(host)))?;
-            let vm = &self.0.vm;
+            let args = args.into_qc_args(&ArgContext::new(Some(&host.reborrow())))?;
             let value = match function.as_function() {
-                Function::Index(index) => vm.run(host, *index, args)?,
-                Function::Host(function) => vm.run_dynamic(host, &**function, args)?,
+                Function::Index(index) => self.vm.run(host, *index, args)?,
+                Function::Host(function) => self.vm.run_dynamic(host, &**function, args)?,
             };
             R::from_return(&value, host)
         })

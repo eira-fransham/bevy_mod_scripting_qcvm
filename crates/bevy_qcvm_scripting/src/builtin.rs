@@ -1,6 +1,6 @@
 //! Builtins written as typed Rust functions.
 
-use std::{any::Any, borrow::Cow, fmt, marker::PhantomData, sync::Arc};
+use std::{borrow::Cow, fmt, sync::Arc};
 
 use bevy_ecs::{entity::Entity, world::World};
 use bevy_log::warn;
@@ -8,7 +8,7 @@ use bevy_math::Vec3;
 use qcvm::{
     MAX_ARGS, Type, Value,
     arrayvec::ArrayVec,
-    userdata::{BuiltinArgs, ErasedContext, ErasedFunction, FnCall, QcType},
+    userdata::{BuiltinArgs, ErasedFunction, FnCall, QcType},
 };
 
 use crate::{
@@ -19,19 +19,19 @@ use crate::{
 /// What a builtin that takes `&mut QcCall` as its first argument can use: the world, the VM that
 /// is running and the arguments it was called with.
 pub struct QcCall<'a> {
-    host: &'a mut HostCtx,
+    host: HostCtx<'a>,
     args: BuiltinArgs<'a>,
 }
 
 impl<'a> QcCall<'a> {
     /// The host's context.
-    pub fn host(&self) -> &HostCtx {
-        self.host
+    pub fn host(&self) -> &HostCtx<'a> {
+        &self.host
     }
 
     /// The host's context, mutably.
-    pub fn host_mut(&mut self) -> &mut HostCtx {
-        self.host
+    pub fn host_mut(&mut self) -> &mut HostCtx<'a> {
+        &mut self.host
     }
 
     /// The world.
@@ -56,12 +56,12 @@ impl<'a> QcCall<'a> {
     }
 
     /// The storage of the VM that is running.
-    pub fn storage(&self) -> &Arc<dyn QcStorage> {
+    pub fn storage(&self) -> &'a Arc<dyn QcStorage> {
         self.host.storage()
     }
 
     /// The storage of the VM that is running, as a `T`.
-    pub fn storage_as<T: QcStorage>(&self) -> anyhow::Result<&T> {
+    pub fn storage_as<T: QcStorage>(&self) -> anyhow::Result<&'a T> {
         self.host.storage().downcast_ref().ok_or_else(|| {
             anyhow::format_err!(
                 "The storage of this VM isn't a {}",
@@ -97,8 +97,7 @@ impl<'a> QcCall<'a> {
         function: impl Into<QcFunction>,
         args: impl IntoQcArgs,
     ) -> anyhow::Result<R> {
-        let instance = self.host.instance();
-        instance.call(self.host.world_mut(), &function.into(), args)
+        self.host.call(function, args)
     }
 }
 
@@ -127,8 +126,9 @@ pub trait QcBuiltinFn<M>: Send + Sync + 'static {
     /// The types of the builtin's arguments.
     fn signature() -> ArrayVec<Type, MAX_ARGS>;
 
-    /// Calls the builtin.
-    fn call(&self, call: FnCall<'_>) -> anyhow::Result<Value>;
+    /// Calls the builtin with `args`. `host` is only `None` if the builtin doesn't need it (see
+    /// [`QcBuiltinFn::NEEDS_HOST`]).
+    fn call(&self, host: Option<&mut HostCtx<'_>>, args: BuiltinArgs<'_>) -> anyhow::Result<Value>;
 }
 
 /// Adds the type of argument `A` to `signature`.
@@ -141,11 +141,12 @@ fn push_arg<A: FromQcArg>(signature: &mut ArrayVec<Type, MAX_ARGS>) {
     }
 }
 
-/// The host's own context, from the context a builtin was given.
-fn host_of(context: &mut dyn ErasedContext) -> anyhow::Result<&mut HostCtx> {
-    (context as &mut dyn Any)
-        .downcast_mut::<HostCtx>()
-        .ok_or_else(|| anyhow::format_err!("Builtin was called with a context that isn't a `HostCtx`"))
+/// The error for a builtin that needs the host but was called without it.
+fn no_host() -> anyhow::Error {
+    anyhow::format_err!(
+        "This builtin needs the host, but was called without it (only VMs loaded by \
+         `bevy_qcvm_scripting` can call it)"
+    )
 }
 
 /// A failure to read an argument: either an error, or a removed entity (see [`SkipBuiltin`]),
@@ -202,14 +203,17 @@ macro_rules! builtin_fn {
             }
 
             #[allow(non_snake_case, unused_mut, unused_variables, unused_assignments)]
-            fn call(&self, call: FnCall<'_>) -> anyhow::Result<Value> {
-                let args = call.args();
-                let host = if <Self as QcBuiltinFn<_>>::NEEDS_HOST {
-                    Some(&*host_of(call.into_context())?)
-                } else {
-                    None
+            fn call(
+                &self,
+                host: Option<&mut HostCtx<'_>>,
+                args: BuiltinArgs<'_>,
+            ) -> anyhow::Result<Value> {
+                let host = match host {
+                    Some(host) => Some(host.reborrow()),
+                    None if <Self as QcBuiltinFn<_>>::NEEDS_HOST => return Err(no_host()),
+                    None => None,
                 };
-                let cx = ArgContext::new(host);
+                let cx = ArgContext::new(host.as_ref());
 
                 let mut index = 0;
                 $(
@@ -243,16 +247,20 @@ macro_rules! builtin_fn {
             }
 
             #[allow(non_snake_case, unused_mut, unused_variables, unused_assignments)]
-            fn call(&self, call: FnCall<'_>) -> anyhow::Result<Value> {
-                let args = call.args();
-                let host = host_of(call.into_context())?;
+            fn call(
+                &self,
+                host: Option<&mut HostCtx<'_>>,
+                args: BuiltinArgs<'_>,
+            ) -> anyhow::Result<Value> {
+                let host = host.ok_or_else(no_host)?;
+                let mut qc_call = QcCall { host: host.reborrow(), args };
 
                 let mut index = 0;
                 $(
                     let $arg = match <$arg as FromQcArg>::from_arg(
-                        &args,
+                        &qc_call.args,
                         index,
-                        &ArgContext::new(Some(host)),
+                        &ArgContext::new(Some(&qc_call.host.reborrow())),
                     ) {
                         Ok(arg) => arg,
                         Err(error) => return arg_error(error),
@@ -260,13 +268,12 @@ macro_rules! builtin_fn {
                     index += 1;
                 )*
 
-                let mut qc_call = QcCall { host, args };
                 let ret = $with_call::<Ret, $(<$arg as FromQcArg>::Item<'_>),*>(
                     self,
                     &mut qc_call,
                     $($arg),*
                 );
-                ret.into_qc_value(&ArgContext::new(Some(qc_call.host)))
+                ret.into_qc_value(&ArgContext::new(Some(&qc_call.host.reborrow())))
             }
         }
     };
@@ -282,36 +289,56 @@ builtin_fn!(call6, call6_with; A0, A1, A2, A3, A4, A5);
 builtin_fn!(call7, call7_with; A0, A1, A2, A3, A4, A5, A6);
 builtin_fn!(call8, call8_with; A0, A1, A2, A3, A4, A5, A6, A7);
 
-/// A [`QcBuiltinFn`] as an [`ErasedFunction`], which is what is registered.
-pub(crate) struct TypedBuiltin<F, M> {
-    function: F,
+/// A builtin that is called by [`HostCtx`] (see
+/// [`ErasedContext::dyn_call_builtin`](qcvm::userdata::ErasedContext::dyn_call_builtin)), which is
+/// what [`QcBuiltinFn`]s are registered as. It is one concrete type so that the context can find
+/// it by downcasting.
+pub(crate) struct HostBuiltin {
     name: Cow<'static, str>,
-    _marker: PhantomData<fn() -> M>,
+    signature: ArrayVec<Type, MAX_ARGS>,
+    needs_host: bool,
+    #[expect(clippy::type_complexity, reason = "only used here")]
+    function: Box<
+        dyn Fn(Option<&mut HostCtx<'_>>, BuiltinArgs<'_>) -> anyhow::Result<Value> + Send + Sync,
+    >,
 }
 
-impl<F, M> TypedBuiltin<F, M> {
-    pub(crate) fn new(name: Cow<'static, str>, function: F) -> Self {
+impl HostBuiltin {
+    pub(crate) fn new<F, M>(name: Cow<'static, str>, function: F) -> Self
+    where
+        F: QcBuiltinFn<M>,
+    {
         Self {
-            function,
             name,
-            _marker: PhantomData,
+            signature: F::signature(),
+            needs_host: F::NEEDS_HOST,
+            function: Box::new(move |host, args| function.call(host, args)),
         }
+    }
+
+    /// Calls the builtin. `host` may only be `None` if it doesn't need the host.
+    pub(crate) fn call(
+        &self,
+        host: Option<&mut HostCtx<'_>>,
+        args: BuiltinArgs<'_>,
+    ) -> anyhow::Result<Value> {
+        (self.function)(host, args)
     }
 }
 
-impl<F, M> fmt::Debug for TypedBuiltin<F, M> {
+impl fmt::Debug for HostBuiltin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "builtin {}", self.name)
     }
 }
 
-impl<F, M> PartialEq for TypedBuiltin<F, M> {
+impl PartialEq for HostBuiltin {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self, other)
     }
 }
 
-impl<F, M> QcType for TypedBuiltin<F, M> {
+impl QcType for HostBuiltin {
     fn type_(&self) -> Type {
         Type::Function
     }
@@ -321,20 +348,20 @@ impl<F, M> QcType for TypedBuiltin<F, M> {
     }
 }
 
-impl<F, M> ErasedFunction for TypedBuiltin<F, M>
-where
-    F: QcBuiltinFn<M>,
-    M: 'static,
-{
+impl ErasedFunction for HostBuiltin {
     fn dyn_signature(&self) -> anyhow::Result<ArrayVec<Type, MAX_ARGS>> {
-        Ok(F::signature())
+        Ok(self.signature.clone())
     }
 
     fn dyn_needs_host(&self) -> bool {
-        F::NEEDS_HOST
+        self.needs_host
     }
 
-    fn dyn_call(&self, context: FnCall<'_>) -> anyhow::Result<Value> {
-        self.function.call(context)
+    /// Only called without the host: [`HostCtx`] calls builtins itself.
+    fn dyn_call(&self, call: FnCall<'_>) -> anyhow::Result<Value> {
+        if self.needs_host {
+            return Err(no_host());
+        }
+        self.call(None, call.args())
     }
 }

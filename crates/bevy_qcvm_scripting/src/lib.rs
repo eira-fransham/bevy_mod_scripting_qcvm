@@ -22,6 +22,7 @@
 //! globals are accessed by offset.
 
 #![deny(missing_docs)]
+#![forbid(unsafe_code)]
 
 mod asset;
 mod builtin;

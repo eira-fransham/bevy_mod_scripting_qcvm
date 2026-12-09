@@ -176,7 +176,7 @@ pub(crate) fn state(
     context.dyn_state(frame, think)
 }
 
-impl<Alloc, Caller> VmMemory for ExecutionCtx<'_, dyn ErasedContext, Alloc, Caller>
+impl<'a, 'c, Alloc, Caller> VmMemory for ExecutionCtx<'a, dyn ErasedContext + 'c, Alloc, Caller>
 where
     Alloc: ScopedAlloc,
     Caller: fmt::Debug + QcMemory,
@@ -336,7 +336,7 @@ impl fmt::Display for Opcode {
     }
 }
 
-impl<Alloc, Caller> ExecutionCtx<'_, dyn ErasedContext, Alloc, Caller>
+impl<'a, 'c, Alloc, Caller> ExecutionCtx<'a, dyn ErasedContext + 'c, Alloc, Caller>
 where
     Alloc: ScopedAlloc,
     Caller: fmt::Debug + QcMemory,
@@ -375,7 +375,7 @@ where
 
         let vm_value: VmValue = self
             .with_builtin_call(name, RawArgs(params), builtin.dyn_needs_host(), |call| {
-                builtin.dyn_call(call)
+                crate::userdata::call_builtin(builtin, call)
             })
             .and_then(|result| result)
             .with_context(|| format!("in builtin {}", name))?
@@ -385,7 +385,7 @@ where
     }
 }
 
-impl<Alloc> ExecutionCtx<'_, dyn ErasedContext, Alloc>
+impl<'a, 'c, Alloc> ExecutionCtx<'a, dyn ErasedContext + 'c, Alloc>
 where
     Alloc: ScopedAlloc,
 {

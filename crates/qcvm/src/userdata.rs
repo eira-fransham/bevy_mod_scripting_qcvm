@@ -109,9 +109,50 @@ pub trait Context {
 }
 
 /// A type-erased context that can be used for dynamic dispatch.
-pub trait ErasedContext: Any {
+pub trait ErasedContext {
     /// Dynamic version of [`Context::builtin`].
     fn dyn_builtin(&self, def: &BuiltinDef) -> anyhow::Result<Arc<dyn ErasedFunction>>;
+
+    /// This context as [`Any`], for builtins that downcast the context they are given (see
+    /// [`FnCall`]). Contexts that implement [`Context`] are; others are `None` by default.
+    fn dyn_as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        None
+    }
+
+    /// Calls `function`, a builtin returned by [`ErasedContext::dyn_builtin`] (or a host function
+    /// that QuakeC got from elsewhere, e.g. a field), with `args`. Return `None` to call it with
+    /// [`ErasedFunction::dyn_call`] instead, which is the default.
+    ///
+    /// This lets a context run its own builtins with its concrete type, e.g. by downcasting
+    /// `function` (which is `'static`, unlike the context) to a type of its own. Builtins called
+    /// like this can call back into QuakeC by running the VM again, rather than with
+    /// [`FnCall::call`].
+    ///
+    /// This is only called on the host's own context: a builtin that doesn't use the host (see
+    /// [`ErasedFunction::dyn_needs_host`]) may be called with [`ErasedFunction::dyn_call`] when
+    /// QuakeC's accesses to the host are cached.
+    fn dyn_call_builtin(
+        &mut self,
+        function: &dyn ErasedFunction,
+        args: BuiltinArgs<'_>,
+    ) -> Option<anyhow::Result<Value>> {
+        let _ = (function, args);
+        None
+    }
+
+    /// Whether this is the access cache's wrapper around the host's context, for
+    /// [`crate::access_cache::host_context`]. Only that wrapper overrides this.
+    #[doc(hidden)]
+    fn dyn_is_access_cache(&self) -> bool {
+        false
+    }
+
+    /// For the access cache's wrapper (see [`ErasedContext::dyn_is_access_cache`]): flushes it and
+    /// returns the host's context.
+    #[doc(hidden)]
+    fn dyn_flush_access_cache(&mut self) -> anyhow::Result<&mut dyn ErasedContext> {
+        anyhow::bail!("Not the access cache")
+    }
 
     /// Dynamic version of [`Context::state`].
     fn dyn_state(&mut self, _frame: f32, _think_fn: Value) -> anyhow::Result<()> {
@@ -205,6 +246,10 @@ where
 {
     fn dyn_builtin(&self, def: &BuiltinDef) -> anyhow::Result<Arc<dyn ErasedFunction>> {
         Ok(self.builtin(def).map_err(|e| anyhow::format_err!("{e}"))? as Arc<dyn ErasedFunction>)
+    }
+
+    fn dyn_as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        Some(self)
     }
 
     fn dyn_state(&mut self, frame: f32, think_fn: Value) -> anyhow::Result<()> {
@@ -439,7 +484,7 @@ pub(crate) trait Reentry {
 
 /// The function call context, containing both the user context and the current VM context
 /// (which can be used to call into QuakeC functions).
-pub struct FnCall<'a, T: ?Sized = dyn ErasedContext> {
+pub struct FnCall<'a, T: ?Sized + 'a = dyn ErasedContext + 'a> {
     pub(crate) context: &'a mut T,
     pub(crate) args: &'a crate::RawArgs,
     pub(crate) strings: &'a StringTable,
@@ -669,7 +714,7 @@ impl<'a> BuiltinArgs<'a> {
     }
 }
 
-impl<'a> FnCall<'a, dyn ErasedContext> {
+impl<'a> FnCall<'a, dyn ErasedContext + 'a> {
     fn downcast<T>(self) -> Option<FnCall<'a, T>>
     where
         T: Any,
@@ -683,7 +728,7 @@ impl<'a> FnCall<'a, dyn ErasedContext> {
         } = self;
 
         Some(FnCall {
-            context: (context as &mut dyn Any).downcast_mut()?,
+            context: context.dyn_as_any_mut()?.downcast_mut()?,
             args,
             strings,
             functions,
@@ -716,6 +761,19 @@ where
         )?;
 
         Ok(ReturnValue::new(scalars, self.strings))
+    }
+}
+
+/// Calls `function` with `call`, letting the context call it itself if it wants to (see
+/// [`ErasedContext::dyn_call_builtin`]).
+pub(crate) fn call_builtin(
+    function: &dyn ErasedFunction,
+    call: FnCall<'_>,
+) -> anyhow::Result<Value> {
+    let args = call.args();
+    match call.context.dyn_call_builtin(function, args) {
+        Some(result) => result,
+        None => function.dyn_call(call),
     }
 }
 

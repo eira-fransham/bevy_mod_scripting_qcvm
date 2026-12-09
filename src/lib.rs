@@ -33,6 +33,7 @@
 //! `progs.dat` again (e.g. when changing level) doesn't compile it again.
 
 #![deny(missing_docs)]
+#![forbid(unsafe_code)]
 
 use std::{
     any::{Any, TypeId},
@@ -45,7 +46,7 @@ use std::{
 };
 
 use bevy_ecs::{
-    component::{Component, ComponentId},
+    component::Component,
     entity::Entity,
     storage::SparseSetIndex as _,
     world::World,
@@ -294,8 +295,6 @@ struct Magic {
 struct WorldCache {
     world: WorldGuard<'static>,
     magic: Magic,
-    qc_entity: ComponentId,
-    qc_worldspawn: ComponentId,
 }
 
 impl WorldCache {
@@ -309,31 +308,12 @@ impl WorldCache {
                 set: registry.magic_functions.set,
             }
         };
-        let component_id = |type_id: TypeId| {
-            world
-                .get_component_id(type_id)?
-                .ok_or_else(|| InteropError::unregistered_component_or_resource_type(type_id))
-        };
-        Ok(Self {
-            qc_entity: component_id(TypeId::of::<QcEntity>())?,
-            qc_worldspawn: component_id(TypeId::of::<QcWorldspawn>())?,
-            magic,
-            world,
-        })
+        Ok(Self { magic, world })
     }
 
-    /// A reference to `entity`'s `C`, which must be [`QcEntity`] or [`QcWorldspawn`].
-    fn component_ref<C: Component>(&self, entity: Entity) -> ReflectReference {
-        let type_id = TypeId::of::<C>();
-        let component_id = if type_id == TypeId::of::<QcEntity>() {
-            self.qc_entity
-        } else if type_id == TypeId::of::<QcWorldspawn>() {
-            self.qc_worldspawn
-        } else {
-            unreachable!("Only `QcEntity` and `QcWorldspawn` references are cached")
-        };
-        // SAFETY: `component_id` is the ID of `C`, as it was looked up by `C`'s `TypeId` above.
-        unsafe { ReflectReference::new_component_ref_by_id(entity, component_id, type_id) }
+    /// A reference to `entity`'s `C`.
+    fn component_ref<C: Component>(&self, entity: Entity) -> Result<ReflectReference, InteropError> {
+        ReflectReference::new_component_ref::<C>(entity, self.world.clone())
     }
 
     fn get<C: Component>(
@@ -341,7 +321,7 @@ impl WorldCache {
         entity: Entity,
         key: ScriptValue,
     ) -> Result<ScriptValue, InteropError> {
-        (self.magic.get)(FUNCTION_CALL_CONTEXT, self.component_ref::<C>(entity), key)
+        (self.magic.get)(FUNCTION_CALL_CONTEXT, self.component_ref::<C>(entity)?, key)
     }
 
     fn set<C: Component>(
@@ -352,7 +332,7 @@ impl WorldCache {
     ) -> Result<(), InteropError> {
         (self.magic.set)(
             FUNCTION_CALL_CONTEXT,
-            self.component_ref::<C>(entity),
+            self.component_ref::<C>(entity)?,
             key,
             value,
         )
@@ -795,6 +775,10 @@ impl BevyScriptContext {
 }
 
 impl ErasedContext for BevyScriptContext {
+    fn dyn_as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        Some(self)
+    }
+
     fn dyn_builtin(&self, def: &qcvm::BuiltinDef) -> anyhow::Result<Arc<dyn ErasedFunction>> {
         let slot = usize::try_from(def.index)
             .ok()
@@ -1104,8 +1088,12 @@ impl BevyBuiltin {
     }
 
     fn call(&self, context: FnCall<'_>) -> Result<qcvm::Value, InteropError> {
-        let erased: &dyn Any = &*context;
-        let Some(script_context) = erased.downcast_ref::<BevyScriptContext>() else {
+        let call_args = context.args();
+        let Some(script_context) = context
+            .into_context()
+            .dyn_as_any_mut()
+            .and_then(|context| context.downcast_ref::<BevyScriptContext>())
+        else {
             return Err(InteropError::external_boxed(
                 "Builtins registered with `bevy_mod_scripting` can only be called by \
                  `bevy_mod_scripting_qcvm`"
@@ -1113,12 +1101,12 @@ impl BevyBuiltin {
             ));
         };
         let sig = &self.signature;
-        let argc = context.num_args();
-        let args = context
-            .arguments(sig)
-            .zip(sig)
+        let argc = call_args.len();
+        let args = sig
+            .iter()
             .enumerate()
-            .map(|(i, (val, ty))| {
+            .map(|(i, ty)| {
+                let val = call_args.value(i, *ty);
                 let val = val.map_err(qc_interop_error)?;
                 // Arguments that weren't passed are the zero of their type, so that builtins
                 // can take optional arguments of any type.
@@ -1152,7 +1140,7 @@ impl BevyBuiltin {
             argc,
             vectors: (0..argc.min(qcvm::MAX_ARGS))
                 .map(|i| {
-                    context
+                    call_args
                         .vector_arg(i)
                         .map(|v| Vec3::from_array(v.to_array()))
                 })
@@ -1228,7 +1216,7 @@ impl WorldSource<'_> {
             Self::Thread => {
                 ReflectReference::new_component_ref::<QcEntity>(entity, thread_context()?.world)
             }
-            Self::Cached(cache) => Ok(cache.component_ref::<QcEntity>(entity)),
+            Self::Cached(cache) => cache.component_ref::<QcEntity>(entity),
         }
     }
 }

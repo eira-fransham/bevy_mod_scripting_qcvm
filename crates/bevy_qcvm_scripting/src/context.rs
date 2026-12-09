@@ -1,35 +1,26 @@
 //! The host side of a call into QuakeC.
-//!
-//! This is the only module with `unsafe` code: [`HostCtx`] holds a pointer to the world, because
-//! `qcvm` requires contexts to be `'static`.
 
-use std::{cell::RefCell, num::NonZero, ptr::NonNull, sync::Arc};
+use std::{any::Any, cell::RefCell, num::NonZero, sync::Arc};
 
 use bevy_ecs::{entity::Entity, world::World};
 use qcvm::{
     BuiltinDef, EntityRef, EntityTypeDef, Type, Value,
-    userdata::{AddrError, ErasedContext, ErasedFunction},
+    userdata::{AddrError, BuiltinArgs, ErasedContext, ErasedFunction},
 };
 
 use crate::{
-    QcFunction, QcStorage, QcVmInstance, RemovedEntities, components::vm_root, vm::QcVmShared,
+    FromQcReturn, IntoQcArgs, QcFunction, QcStorage, QcVmInstance, RemovedEntities,
+    builtin::HostBuiltin, components::vm_root, vm::QcVmShared,
 };
 
 /// The host's context while QuakeC runs: the world, and the VM that is running.
 ///
 /// Builtins reach this through [`QcCall`](crate::QcCall).
-pub struct HostCtx {
-    /// The world that QuakeC is running in.
-    ///
-    /// This is a pointer rather than a reference because `qcvm` requires contexts to be `'static`.
-    /// A `HostCtx` is only created by [`HostCtx::scope`], which borrows the world mutably for as
-    /// long as the `HostCtx` lives and only lends it out by reference, so this is always valid
-    /// and nothing else uses the world while it does. The world is only reached through
-    /// [`HostCtx::world`] and [`HostCtx::world_mut`], which borrow `self` accordingly.
-    world: NonNull<World>,
-    shared: Arc<QcVmShared>,
+pub struct HostCtx<'w> {
+    world: &'w mut World,
+    shared: &'w Arc<QcVmShared>,
     /// Entities that are known to belong to this VM, so that their owner isn't checked again.
-    owned: RefCell<hashbrown::HashSet<Entity>>,
+    owned: &'w RefCell<hashbrown::HashSet<Entity>>,
 }
 
 /// An entity argument that was removed, under [`RemovedEntities::Zero`]: the builtin isn't run.
@@ -44,32 +35,39 @@ impl std::fmt::Display for SkipBuiltin {
 
 impl std::error::Error for SkipBuiltin {}
 
-impl HostCtx {
-    /// Runs `run` with a context for `instance` in `world`.
+impl<'w> HostCtx<'w> {
+    /// Runs `run` with a context for the VM `shared` in `world`.
     pub(crate) fn scope<O>(
         world: &mut World,
-        instance: &QcVmInstance,
-        run: impl FnOnce(&mut HostCtx) -> O,
+        shared: &Arc<QcVmShared>,
+        run: impl FnOnce(&mut HostCtx<'_>) -> O,
     ) -> O {
-        let mut ctx = HostCtx {
-            world: NonNull::from(world),
-            shared: instance.0.clone(),
-            owned: Default::default(),
-        };
-        run(&mut ctx)
+        let owned = RefCell::default();
+        run(&mut HostCtx {
+            world,
+            shared,
+            owned: &owned,
+        })
+    }
+
+    /// This context, borrowed for a shorter time.
+    pub fn reborrow(&mut self) -> HostCtx<'_> {
+        HostCtx {
+            world: self.world,
+            shared: self.shared,
+            owned: self.owned,
+        }
     }
 
     /// The world.
     pub fn world(&self) -> &World {
-        // SAFETY: see `HostCtx::world`.
-        unsafe { self.world.as_ref() }
+        self.world
     }
 
     /// The world, mutably. This can be used to call into QuakeC again (see
-    /// [`QcVmExt`](crate::QcVmExt)).
+    /// [`QcVmExt`](crate::QcVmExt)), though [`HostCtx::call`] is simpler.
     pub fn world_mut(&mut self) -> &mut World {
-        // SAFETY: see `HostCtx::world`.
-        unsafe { self.world.as_mut() }
+        self.world
     }
 
     /// The VM that is running.
@@ -83,7 +81,7 @@ impl HostCtx {
     }
 
     /// The storage of the VM that is running.
-    pub fn storage(&self) -> &Arc<dyn QcStorage> {
+    pub fn storage(&self) -> &'w Arc<dyn QcStorage> {
         &self.shared.storage
     }
 
@@ -97,12 +95,22 @@ impl HostCtx {
         self.shared.entity_ref(entity)
     }
 
+    /// Calls the QuakeC (or host) function `function` of the VM that is running with `args`,
+    /// returning its result as `R`. This runs QuakeC re-entrantly.
+    pub fn call<R: FromQcReturn>(
+        &mut self,
+        function: impl Into<QcFunction>,
+        args: impl IntoQcArgs,
+    ) -> anyhow::Result<R> {
+        self.shared.call(self.world, &function.into(), args)
+    }
+
     /// Whether `entity` was removed, and the VM treats removed entities as zero (see
     /// [`RemovedEntities::Zero`]).
     pub fn is_removed(&self, entity: Entity) -> bool {
         self.shared.removed_entities == RemovedEntities::Zero
             && entity != self.shared.worldspawn
-            && self.world().get_entity(entity).is_err()
+            && self.world.get_entity(entity).is_err()
     }
 
     /// Checks that `entity` belongs to the VM that is running (or, if the VM allows it, that it
@@ -112,7 +120,7 @@ impl HostCtx {
             return Ok(());
         }
 
-        let root = vm_root(self.world(), entity);
+        let root = vm_root(self.world, entity);
         if root == Some(self.shared.worldspawn) {
             self.owned.borrow_mut().insert(entity);
             Ok(())
@@ -125,12 +133,6 @@ impl HostCtx {
                 self.shared.worldspawn
             )
         }
-    }
-
-    /// The storage and the world, borrowed at once (without cloning the storage's `Arc`).
-    fn storage_and_world(&mut self) -> (&dyn QcStorage, &mut World) {
-        // SAFETY: see `HostCtx::world`.
-        (&*self.shared.storage, unsafe { self.world.as_mut() })
     }
 
     /// `result` of an access to `entity`, with errors from removed entities replaced by `zero`
@@ -166,7 +168,7 @@ impl QcVmShared {
     }
 }
 
-impl ErasedContext for HostCtx {
+impl ErasedContext for HostCtx<'_> {
     fn dyn_builtin(&self, def: &BuiltinDef) -> anyhow::Result<Arc<dyn ErasedFunction>> {
         let shared = &self.shared;
         let number = def.builtin_number();
@@ -184,10 +186,18 @@ impl ErasedContext for HostCtx {
             })
     }
 
+    fn dyn_call_builtin(
+        &mut self,
+        function: &dyn ErasedFunction,
+        args: BuiltinArgs<'_>,
+    ) -> Option<anyhow::Result<Value>> {
+        let builtin = (function as &dyn Any).downcast_ref::<HostBuiltin>()?;
+        Some(builtin.call(Some(self), args))
+    }
+
     fn dyn_state(&mut self, frame: f32, think_fn: Value) -> anyhow::Result<()> {
         let think = QcFunction::from_value(think_fn)?;
-        let (storage, world) = self.storage_and_world();
-        storage.state(world, frame, think)
+        self.shared.storage.state(self.world, frame, think)
     }
 
     fn dyn_entity_get(
@@ -198,10 +208,7 @@ impl ErasedContext for HostCtx {
         _entity_def: &EntityTypeDef,
     ) -> Result<Value, AddrError<anyhow::Error>> {
         let entity = self.entity(erased_ent);
-        let result = self
-            .shared
-            .storage
-            .get_field(self.world(), entity, field, ty);
+        let result = self.shared.storage.get_field(self.world, entity, field, ty);
         self.removed_or(entity, result, || Value::zero(ty))
     }
 
@@ -213,18 +220,16 @@ impl ErasedContext for HostCtx {
         _entity_def: &EntityTypeDef,
     ) -> Result<(), AddrError<anyhow::Error>> {
         let entity = self.entity(erased_ent);
-        let (storage, world) = self.storage_and_world();
-        let result = storage.set_field(world, entity, field, value);
+        let result = self.shared.storage.set_field(self.world, entity, field, value);
         self.removed_or(entity, result, || ())
     }
 
     fn dyn_global(&self, def: u16, ty: Type) -> Result<Value, AddrError<anyhow::Error>> {
-        self.shared.storage.get_global(self.world(), def, ty)
+        self.shared.storage.get_global(self.world, def, ty)
     }
 
     fn dyn_set_global(&mut self, def: u16, value: Value) -> Result<(), AddrError<anyhow::Error>> {
-        let (storage, world) = self.storage_and_world();
-        storage.set_global(world, def, value)
+        self.shared.storage.set_global(self.world, def, value)
     }
 
     fn dyn_global_type(&self, def: u16) -> Option<Type> {

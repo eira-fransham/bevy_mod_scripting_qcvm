@@ -6,7 +6,7 @@ use bevy_ecs::{resource::Resource, world::World};
 use parking_lot::RwLock;
 use qcvm::userdata::ErasedFunction;
 
-use crate::builtin::{QcBuiltinFn, TypedBuiltin};
+use crate::builtin::{HostBuiltin, QcBuiltinFn};
 
 /// A registered builtin.
 #[derive(Clone)]
@@ -174,7 +174,7 @@ impl<'a, N: 'static> NamespaceBuilder<'a, N> {
         F: QcBuiltinFn<M>,
         M: 'static,
     {
-        let function = Arc::new(TypedBuiltin::new(name.clone(), function));
+        let function = Arc::new(HostBuiltin::new(name.clone(), function));
         self.registry.insert(
             TypeId::of::<N>(),
             name,

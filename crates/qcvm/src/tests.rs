@@ -3016,13 +3016,18 @@ impl ErasedTestContext {
 
     /// The host's own context, from a builtin's.
     fn of<'a>(call: &'a mut FnCall<'_>) -> &'a mut Self {
-        (call.context_mut() as &mut dyn std::any::Any)
-            .downcast_mut()
+        call.context_mut()
+            .dyn_as_any_mut()
+            .and_then(|context| context.downcast_mut())
             .expect("builtins that need the host get its own context")
     }
 }
 
 impl ErasedContext for ErasedTestContext {
+    fn dyn_as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn dyn_builtin(&self, def: &crate::BuiltinDef) -> anyhow::Result<Arc<dyn ErasedFunction>> {
         self.resolutions.set(self.resolutions.get() + 1);
         let name = def.name.as_bytes().unwrap_or_default();
@@ -3207,7 +3212,7 @@ fn builtin_args_are_typed_and_borrowed() {
 fn builtins_without_the_host_keep_the_access_cache() {
     for needs_host in [false, true] {
         let peek = erased_builtin(&[], needs_host, |mut call| {
-            if call_needs_host(&call) {
+            if call_needs_host(&mut call) {
                 let ctx = ErasedTestContext::of(&mut call);
                 let value = get_field(&ctx.inner.fields, 1, "float_field", Type::Float, None);
                 ctx.recorded.push(value);
@@ -3256,6 +3261,98 @@ fn builtins_without_the_host_keep_the_access_cache() {
 }
 
 /// Whether the builtin was given the host's own context.
-fn call_needs_host(call: &FnCall<'_>) -> bool {
-    (&**call as &dyn std::any::Any).is::<ErasedTestContext>()
+fn call_needs_host(call: &mut FnCall<'_>) -> bool {
+    call.context_mut()
+        .dyn_as_any_mut()
+        .is_some_and(|context| context.is::<ErasedTestContext>())
+}
+
+/// A context that borrows its state rather than owning it, which it can't be downcast to.
+struct BorrowingContext<'a> {
+    inner: &'a mut TestContext,
+    builtin: Arc<dyn ErasedFunction>,
+    calls: &'a mut usize,
+}
+
+impl ErasedContext for BorrowingContext<'_> {
+    fn dyn_builtin(&self, _def: &crate::BuiltinDef) -> anyhow::Result<Arc<dyn ErasedFunction>> {
+        Ok(self.builtin.clone())
+    }
+
+    /// Runs its own builtins with its own type, which `dyn_call` couldn't.
+    fn dyn_call_builtin(
+        &mut self,
+        function: &dyn ErasedFunction,
+        args: crate::userdata::BuiltinArgs<'_>,
+    ) -> Option<anyhow::Result<Value>> {
+        (function as &dyn std::any::Any).downcast_ref::<ErasedTestFn>()?;
+        *self.calls += 1;
+        Some(Ok(Value::Float(args.len() as f32 + *self.calls as f32)))
+    }
+
+    fn dyn_entity_get(
+        &self,
+        erased_ent: EntityRef,
+        field: u16,
+        ty: Type,
+        entity_def: &EntityTypeDef,
+    ) -> anyhow::Result<Value, AddrError<anyhow::Error>> {
+        self.inner.dyn_entity_get(erased_ent, field, ty, entity_def)
+    }
+
+    fn dyn_entity_set(
+        &mut self,
+        erased_ent: EntityRef,
+        field: u16,
+        value: Value,
+        entity_def: &EntityTypeDef,
+    ) -> anyhow::Result<(), AddrError<anyhow::Error>> {
+        self.inner.dyn_entity_set(erased_ent, field, value, entity_def)
+    }
+
+    fn dyn_global(&self, def: u16, ty: Type) -> Result<Value, AddrError<anyhow::Error>> {
+        self.inner.dyn_global(def, ty)
+    }
+
+    fn dyn_set_global(&mut self, def: u16, value: Value) -> Result<(), AddrError<anyhow::Error>> {
+        self.inner.dyn_set_global(def, value)
+    }
+
+    fn dyn_global_type(&self, def: u16) -> Option<Type> {
+        self.inner.dyn_global_type(def)
+    }
+}
+
+/// A context that isn't `'static` calls its builtins itself (see
+/// [`ErasedContext::dyn_call_builtin`]), with or without the access cache in front of it.
+#[test]
+fn borrowing_contexts_call_their_own_builtins() {
+    for cache_host_access in [false, true] {
+        let mut p = Program::new();
+        let host = p.builtin("host", &[]);
+        let host_ptr = p.function_ptr(host);
+        let main = p.function("main", &[], 0, |_| {
+            vec![
+                stmt(O::Call0, host_ptr, 0, 0),
+                stmt(O::Call0, host_ptr, 0, 0),
+                // The return value of the last call.
+                stmt(O::Return, 1, 0, 0),
+            ]
+        });
+        let vm = p.build_with(VmOptions {
+            cache_host_access,
+            ..VmOptions::default()
+        });
+
+        let mut inner = TestContext::default();
+        let mut calls = 0;
+        let mut ctx = BorrowingContext {
+            inner: &mut inner,
+            builtin: erased_builtin(&[], true, |_| anyhow::bail!("called with `dyn_call`")),
+            calls: &mut calls,
+        };
+        let result = vm.run(&mut ctx, main, ()).unwrap();
+        assert_eq!(result.float().unwrap(), 2.);
+        assert_eq!(calls, 2, "cache_host_access: {cache_host_access}");
+    }
 }

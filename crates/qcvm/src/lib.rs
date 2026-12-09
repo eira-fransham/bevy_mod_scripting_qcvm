@@ -1,4 +1,7 @@
 #![deny(missing_docs)]
+// Only the JIT, which calls generated code, needs `unsafe`.
+#![cfg_attr(not(feature = "jit"), forbid(unsafe_code))]
+#![cfg_attr(feature = "jit", deny(unsafe_code))]
 #![doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))]
 
 use std::{
@@ -36,6 +39,7 @@ mod defs;
 mod entity;
 mod host;
 #[cfg(feature = "jit")]
+#[allow(unsafe_code, reason = "calls generated code")]
 mod jit;
 mod load;
 mod ops;
@@ -1676,7 +1680,7 @@ impl QcVm {
         global_values: &'a GlobalValues,
         alloc: &'a mut Bump,
         params: T,
-    ) -> ExecutionCtx<'a, dyn ErasedContext, &'a mut Bump, CallArgs<T>> {
+    ) -> ExecutionCtx<'a, dyn ErasedContext + 'a, &'a mut Bump, CallArgs<T>> {
         ExecutionCtx {
             alloc,
             memory: ExecutionMemory {
@@ -1859,7 +1863,7 @@ impl QcMemoryMut for ExecutionMemory<'_> {
 #[derive(Debug)]
 struct ExecutionCtx<
     'a,
-    Ctx = dyn ErasedContext,
+    Ctx = dyn ErasedContext + 'a,
     Alloc = BumpScope<'a>,
     Caller = FunctionExecutionCtx<'a>,
 > where
@@ -2176,7 +2180,7 @@ where
     }
 }
 
-impl AsErasedContext for dyn ErasedContext {
+impl AsErasedContext for dyn ErasedContext + '_ {
     fn as_erased_mut(&mut self) -> &mut dyn ErasedContext {
         self
     }
@@ -2252,7 +2256,7 @@ where
     }
 }
 
-impl<Alloc, Caller> ExecutionCtx<'_, dyn ErasedContext, Alloc, Caller>
+impl<'a, 'c, Alloc, Caller> ExecutionCtx<'a, dyn ErasedContext + 'c, Alloc, Caller>
 where
     Alloc: ScopedAlloc,
     Caller: fmt::Debug + QcMemory<Scalar = Option<VmScalar>>,
@@ -2399,7 +2403,7 @@ where
     }
 }
 
-impl<Alloc, Caller> ExecutionCtx<'_, dyn ErasedContext, Alloc, Caller>
+impl<'a, 'c, Alloc, Caller> ExecutionCtx<'a, dyn ErasedContext + 'c, Alloc, Caller>
 where
     Alloc: ScopedAlloc,
     Caller: fmt::Debug + QcMemory,
@@ -2441,7 +2445,7 @@ where
     }
 }
 
-impl<Alloc> ExecutionCtx<'_, dyn ErasedContext, Alloc>
+impl<'a, 'c, Alloc> ExecutionCtx<'a, dyn ErasedContext + 'c, Alloc>
 where
     Alloc: ScopedAlloc,
 {
