@@ -351,17 +351,32 @@ where
         get_typed(self, addr.try_into()?, ty)
     }
 
-    pub(crate) fn enter_builtin(
+    /// Calls a function that isn't in the function table (e.g. a host function stored in a
+    /// field), resolving its signature for this call.
+    pub(crate) fn enter_extern(
         &mut self,
         name: &QcString,
         builtin: &dyn ErasedFunction,
         num_args: usize,
     ) -> anyhow::Result<[VmScalar; 3]> {
-        let sig = builtin.dyn_signature()?;
-        let params = builtin_params(self, name, &sig, num_args)?;
+        let signature = builtin.dyn_signature()?;
+        self.enter_builtin(name, builtin, &signature, num_args)
+    }
+
+    /// Calls `builtin`, which takes `signature`, with `num_args` arguments.
+    pub(crate) fn enter_builtin(
+        &mut self,
+        name: &QcString,
+        builtin: &dyn ErasedFunction,
+        signature: &[Type],
+        num_args: usize,
+    ) -> anyhow::Result<[VmScalar; 3]> {
+        let params = builtin_params(self, name, signature, num_args)?;
 
         let vm_value: VmValue = self
-            .with_builtin_call(name, RawArgs(params), |call| builtin.dyn_call(call))
+            .with_builtin_call(name, RawArgs(params), builtin.dyn_needs_host(), |call| {
+                builtin.dyn_call(call)
+            })
             .and_then(|result| result)
             .with_context(|| format!("in builtin {}", name))?
             .into();
@@ -431,9 +446,15 @@ where
                                 let builtin = functions.builtin_def(def.index).expect(
                                     "Programmer error: function is neither QuakeC nor a builtin",
                                 );
+                                let resolved = functions.resolve_builtin(
+                                    self.compat.options.cache_builtins,
+                                    self.context,
+                                    builtin,
+                                )?;
                                 self.enter_builtin(
                                     &builtin.name,
-                                    &*self.context.dyn_builtin(builtin)?,
+                                    &*resolved.func,
+                                    &resolved.signature,
                                     num_args,
                                 )?
                             }
@@ -444,7 +465,7 @@ where
                             anyhow::bail!("NULL function");
                         }
 
-                        self.enter_builtin(&ANONYMOUS_FUNCTION_NAME, &*func, num_args)?
+                        self.enter_extern(&ANONYMOUS_FUNCTION_NAME, &*func, num_args)?
                     }
                 };
 

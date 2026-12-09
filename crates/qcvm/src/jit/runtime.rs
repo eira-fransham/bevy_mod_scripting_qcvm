@@ -231,8 +231,20 @@ impl<'a> JitCtx<'a> {
         num_args: usize,
         args: &ArgSource<'_>,
     ) -> anyhow::Result<[Slot; 3]> {
-        let sig = builtin.dyn_signature()?;
-        let params = ops::builtin_params(&View { ctx: self, args }, name, &sig, num_args)?;
+        let signature = builtin.dyn_signature()?;
+        self.call_resolved(name, builtin, &signature, num_args, args)
+    }
+
+    /// Like [`JitCtx::call_builtin`], for a builtin whose signature is already known.
+    pub(crate) fn call_resolved(
+        &self,
+        name: &QcString,
+        builtin: &dyn ErasedFunction,
+        signature: &[crate::Type],
+        num_args: usize,
+        args: &ArgSource<'_>,
+    ) -> anyhow::Result<[Slot; 3]> {
+        let params = ops::builtin_params(&View { ctx: self, args }, name, signature, num_args)?;
 
         let mut reentry = JitReentry {
             program: self.program,
@@ -241,7 +253,12 @@ impl<'a> JitCtx<'a> {
             state: self.state,
             depth: self.depth,
         };
-        let value: VmValue = access_cache::host_context(self.context_mut())
+        let context = if builtin.dyn_needs_host() {
+            access_cache::host_context(self.context_mut())
+        } else {
+            Ok(self.context_mut())
+        };
+        let value: VmValue = context
             .and_then(|context| {
                 builtin.dyn_call(FnCall {
                     context,
@@ -295,8 +312,18 @@ impl<'a> JitCtx<'a> {
                         let builtin = functions
                             .builtin_def(def.index)
                             .expect("Programmer error: function is neither QuakeC nor a builtin");
-                        let func = self.context().dyn_builtin(builtin)?;
-                        self.call_builtin(&builtin.name, &*func, num_args, args)
+                        let resolved = functions.resolve_builtin(
+                            self.compat.options.cache_builtins,
+                            self.context(),
+                            builtin,
+                        )?;
+                        self.call_resolved(
+                            &builtin.name,
+                            &*resolved.func,
+                            &resolved.signature,
+                            num_args,
+                            args,
+                        )
                     }
                 }
             }
@@ -933,8 +960,18 @@ impl JitCtx<'_> {
                 let builtin = functions
                     .builtin_def(def.index)
                     .expect("Programmer error: function is neither QuakeC nor a builtin");
-                let func = self.context().dyn_builtin(builtin)?;
-                self.call_builtin(&builtin.name, &*func, def.args.len(), &source)?
+                let resolved = functions.resolve_builtin(
+                    self.compat.options.cache_builtins,
+                    self.context(),
+                    builtin,
+                )?;
+                self.call_resolved(
+                    &builtin.name,
+                    &*resolved.func,
+                    &resolved.signature,
+                    def.args.len(),
+                    &source,
+                )?
             }
         };
 

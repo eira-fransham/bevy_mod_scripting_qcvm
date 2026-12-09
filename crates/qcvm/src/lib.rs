@@ -1303,6 +1303,13 @@ pub struct VmOptions {
     /// - A value that the host would change when it is stored (e.g. by clamping it) reads back
     ///   unchanged until the stores are flushed.
     pub cache_host_access: bool,
+    /// Whether each builtin is resolved (with [`ErasedContext::dyn_builtin`]) only on its first
+    /// call, and the function it resolved to (and its signature) reused for every later call. Off
+    /// by default.
+    ///
+    /// This assumes that the host resolves each builtin to the same function every time, whatever
+    /// context the VM is run with. Reloading the `progs.dat` resolves builtins again.
+    pub cache_builtins: bool,
 }
 
 impl Default for VmOptions {
@@ -1312,6 +1319,7 @@ impl Default for VmOptions {
             max_statements: const { NonZeroU32::new(MAX_OPS_SINGLE_CALL).unwrap() },
             backend: Backend::default(),
             cache_host_access: false,
+            cache_builtins: false,
         }
     }
 }
@@ -1760,7 +1768,7 @@ impl QcVm {
                     let global_values = self.progs.globals.lock();
                     with_pooled_bump(|bump| {
                         self.execution_ctx(context, &limits, &global_values, bump, params)
-                            .enter_builtin(&ANONYMOUS_FUNCTION_NAME, function, num_params)
+                            .enter_extern(&ANONYMOUS_FUNCTION_NAME, function, num_params)
                     })
                 }
             },
@@ -2088,12 +2096,14 @@ where
 {
     /// Runs `func` with the context for calling a builtin named `name` with arguments `args`.
     ///
-    /// If QuakeC's accesses to the host are cached, the cache is flushed first and the builtin is
-    /// given the host's own context (see [`access_cache::host_context`]).
+    /// If QuakeC's accesses to the host are cached and the builtin `needs_host` (see
+    /// [`ErasedFunction::dyn_needs_host`]), the cache is flushed first and the builtin is given the
+    /// host's own context (see [`access_cache::host_context`]).
     fn with_builtin_call<F, O>(
         &mut self,
         name: &QcString,
         args: RawArgs,
+        needs_host: bool,
         func: F,
     ) -> anyhow::Result<O>
     where
@@ -2112,7 +2122,11 @@ where
             functions,
         } = self;
 
-        let context = access_cache::host_context(context.as_erased_mut())?;
+        let context = if needs_host {
+            access_cache::host_context(context.as_erased_mut())?
+        } else {
+            context.as_erased_mut()
+        };
         Ok(alloc.scoped(|alloc| {
             let mut reentry = InterpReentry {
                 alloc,
@@ -2264,8 +2278,17 @@ where
                 let builtin = functions
                     .builtin_def(def.index)
                     .expect("Programmer error: function is neither QuakeC nor a builtin");
-                let func = self.context.dyn_builtin(builtin)?;
-                self.enter_builtin(&builtin.name, &*func, num_args)?
+                let resolved = functions.resolve_builtin(
+                    self.compat.options.cache_builtins,
+                    self.context,
+                    builtin,
+                )?;
+                self.enter_builtin(
+                    &builtin.name,
+                    &*resolved.func,
+                    &resolved.signature,
+                    num_args,
+                )?
             }
         };
 

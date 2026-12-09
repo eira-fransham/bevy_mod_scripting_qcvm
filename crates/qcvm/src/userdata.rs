@@ -16,7 +16,7 @@ use crate::{
     MAX_ARGS, QcMemory, QcParams, QcString, ReturnValue, Type, Value, VectorField, VmType,
     function_args,
     progs::{
-        StringTable, VmScalar,
+        StringRef, StringTable, VmScalar,
         functions::{FunctionRegistry, QcFunctionRef},
     },
     scalar_to_value,
@@ -510,6 +510,159 @@ impl<T: ?Sized> FnCall<'_, T> {
     }
 }
 
+impl<'a, T: ?Sized> FnCall<'a, T> {
+    /// The arguments, typed by the caller, without converting them to [`Value`]s.
+    pub fn args(&self) -> BuiltinArgs<'a> {
+        BuiltinArgs {
+            args: self.args,
+            strings: self.strings,
+        }
+    }
+
+    /// Splits this into its arguments and the rest of the call, so that arguments borrowed from
+    /// the VM (e.g. with [`BuiltinArgs::string_bytes`]) can be held while the context is used.
+    pub fn split(self) -> (BuiltinArgs<'a>, Self) {
+        (self.args(), self)
+    }
+}
+
+/// The arguments to a builtin, read as whatever type the builtin expects.
+///
+/// Arguments past [`BuiltinArgs::len`] weren't passed, and read as zero (or the null string,
+/// entity or function).
+#[derive(Clone, Copy)]
+pub struct BuiltinArgs<'a> {
+    args: &'a crate::RawArgs,
+    strings: &'a StringTable,
+}
+
+impl fmt::Debug for BuiltinArgs<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.args.0.iter()).finish()
+    }
+}
+
+impl<'a> BuiltinArgs<'a> {
+    /// The number of arguments read (the lesser of the number passed and the number in the
+    /// builtin's signature).
+    pub fn len(&self) -> usize {
+        self.args.0.len()
+    }
+
+    /// Whether no arguments were read.
+    pub fn is_empty(&self) -> bool {
+        self.args.0.is_empty()
+    }
+
+    fn scalars(&self, index: usize) -> Option<&'a [VmScalar; 3]> {
+        self.args.0.get(index)
+    }
+
+    fn scalar(&self, index: usize) -> VmScalar {
+        self.scalars(index)
+            .map(|[x, ..]| x.clone())
+            .unwrap_or_default()
+    }
+
+    /// Argument `index` as a float.
+    pub fn float(&self, index: usize) -> anyhow::Result<f32> {
+        match self.scalars(index) {
+            Some([VmScalar::Float(f), ..]) => Ok(*f),
+            Some([scalar, ..]) => Ok(scalar.clone().try_into()?),
+            None => Ok(0.),
+        }
+    }
+
+    /// Argument `index` as a vector.
+    pub fn vector(&self, index: usize) -> anyhow::Result<glam::Vec3> {
+        let Some([x, y, z]) = self.scalars(index) else {
+            return Ok(glam::Vec3::ZERO);
+        };
+
+        let component = |scalar: &VmScalar| -> anyhow::Result<f32> {
+            match scalar {
+                VmScalar::Float(f) => Ok(*f),
+                other => Ok(other.clone().try_into()?),
+            }
+        };
+
+        Ok(glam::Vec3::new(component(x)?, component(y)?, component(z)?))
+    }
+
+    /// Argument `index` as an entity. `None` is the world.
+    pub fn entity(&self, index: usize) -> anyhow::Result<EntityRef> {
+        match self.scalars(index) {
+            Some([VmScalar::Entity(entity), ..]) => Ok(*entity),
+            Some([scalar, ..]) => Ok(scalar.clone().try_into()?),
+            None => Ok(None),
+        }
+    }
+
+    /// The bytes of string argument `index`, without allocating, interning or touching reference
+    /// counts. The null string is `None`.
+    pub fn string_bytes(&self, index: usize) -> anyhow::Result<Option<&'a [u8]>> {
+        match self.scalars(index) {
+            Some([VmScalar::String(StringRef::Id(id)), ..]) => self.strings.id_bytes(*id),
+            Some([VmScalar::String(StringRef::Temp(string)), ..]) => Ok(string.as_bytes()),
+            Some([scalar, ..]) => match StringRef::try_from(scalar.clone())? {
+                StringRef::Id(id) => self.strings.id_bytes(id),
+                StringRef::Temp(_) => unreachable!("only `VmScalar::String` holds a temp string"),
+            },
+            None => Ok(None),
+        }
+    }
+
+    /// String argument `index`, as a [`QcString`]. This is a reference count increment for
+    /// string literals and strings from the host, but interns suffixes of string literals.
+    pub fn string(&self, index: usize) -> anyhow::Result<QcString> {
+        match self.scalars(index) {
+            Some([VmScalar::String(string), ..]) => self.strings.get(string.clone()),
+            Some([scalar, ..]) => self.strings.get(StringRef::try_from(scalar.clone())?),
+            None => Ok(QcString::NULL),
+        }
+    }
+
+    /// Argument `index` as a function.
+    pub fn function(&self, index: usize) -> anyhow::Result<crate::Function> {
+        let func: crate::progs::VmFunctionRef = self.scalar(index).try_into()?;
+        Ok(func.into())
+    }
+
+    /// Argument `index` as a field reference.
+    pub fn field(&self, index: usize) -> anyhow::Result<crate::FieldRef> {
+        let ptr: crate::progs::FieldPtr = self.scalar(index).try_into()?;
+        Ok(crate::FieldRef {
+            offset: u16::try_from(ptr.0.0)?,
+        })
+    }
+
+    /// Argument `index` as a [`Value`] of type `ty`. For [`Type::AnyScalar`], the type of the
+    /// scalar that was passed decides the type of the value.
+    pub fn value(&self, index: usize, ty: Type) -> anyhow::Result<Value> {
+        Ok(match ty {
+            Type::Void => Value::Void,
+            Type::Float => Value::Float(self.float(index)?),
+            Type::Vector => Value::Vector(self.vector(index)?),
+            Type::Entity => Value::Entity(self.entity(index)?),
+            Type::String => Value::String(self.string(index)?),
+            Type::Function => Value::Function(self.function(index)?),
+            Type::Field => Value::Field(self.field(index)?),
+            _ => scalar_to_value(self.scalar(index), self.strings)?,
+        })
+    }
+
+    /// Argument `index` read as a vector, if it was passed and its scalars are floats. See
+    /// [`FnCall::vector_arg`].
+    pub fn vector_arg(&self, index: usize) -> Option<glam::Vec3> {
+        let [x, y, z] = self.scalars(index)?.clone();
+        Some(glam::Vec3::new(
+            x.try_into().ok()?,
+            y.try_into().ok()?,
+            z.try_into().ok()?,
+        ))
+    }
+}
+
 impl<'a> FnCall<'a, dyn ErasedContext> {
     fn downcast<T>(self) -> Option<FnCall<'a, T>>
     where
@@ -564,6 +717,17 @@ where
 pub trait ErasedFunction: QcType + Send + Sync + DynEq {
     /// Dynamic version of [`Function::signature`].
     fn dyn_signature(&self) -> anyhow::Result<ArrayVec<Type, MAX_ARGS>>;
+
+    /// Whether this function uses the host's context ([`FnCall`]'s `Deref`, [`FnCall::context_mut`],
+    /// [`FnCall::call`] and so on). Defaults to `true`.
+    ///
+    /// A function that returns `false` only reads its arguments, so if QuakeC's accesses to the
+    /// host are cached (see [`VmOptions::cache_host_access`](crate::VmOptions)), the cache isn't
+    /// flushed before calling it. The context it is given is then not the host's own context,
+    /// so e.g. downcasting it fails.
+    fn dyn_needs_host(&self) -> bool {
+        true
+    }
 
     /// Dynamic version of [`Function::call`].
     fn dyn_call<'a, 'b>(&'a self, context: FnCall<'b>) -> anyhow::Result<Value>;
