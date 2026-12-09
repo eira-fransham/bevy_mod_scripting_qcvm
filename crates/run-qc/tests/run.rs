@@ -33,16 +33,41 @@ fn assert_bytecode_fresh() {
     );
 }
 
-/// Runs `run-qc` on the fixture.
+/// Runs `run-qc` on the fixture. With the `jit` feature, this also runs it with `--jit`, and checks
+/// that both backends give the same output.
 fn run_qc(globals: Option<&str>, args: &[&str]) -> Output {
     assert_bytecode_fresh();
 
+    let output = run_qc_with(globals, args, false);
+    if cfg!(feature = "jit") {
+        let jit = run_qc_with(globals, args, true);
+        assert_eq!(
+            (
+                &jit.status,
+                String::from_utf8_lossy(&jit.stdout),
+                String::from_utf8_lossy(&jit.stderr)
+            ),
+            (
+                &output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            "run-qc {args:?} differs with the JIT (left) and the interpreter (right)"
+        );
+    }
+    output
+}
+
+fn run_qc_with(globals: Option<&str>, args: &[&str], jit: bool) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_run-qc"));
     if let Some(globals) = globals {
         command.args(["--globals", globals]);
     }
     // Leading flags (e.g. `--print-globals`) go before the positional arguments.
     let flags = args.iter().take_while(|arg| arg.starts_with("--")).count();
+    if jit {
+        command.arg("--jit");
+    }
     command
         .args(&args[..flags])
         .arg(fixture("test.dat"))

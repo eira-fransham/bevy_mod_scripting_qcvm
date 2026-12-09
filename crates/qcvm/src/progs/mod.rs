@@ -3,7 +3,7 @@ pub mod globals;
 
 use std::{cmp::Ordering, ffi::CStr, fmt, ops::Deref, sync::Arc};
 
-use crate::{HashMap, QcString, userdata::DynEq as _};
+use crate::{HashMap, QcString};
 #[cfg(feature = "reflect")]
 use bevy_reflect::Reflect;
 use glam::Vec3;
@@ -73,16 +73,22 @@ impl StringTable {
     /// is `None`.
     pub fn bytes<'a>(&'a self, id: &'a StringRef) -> anyhow::Result<Option<&'a [u8]>> {
         match id {
-            StringRef::Id(0) => Ok(None),
-            StringRef::Id(id) => {
-                let bytes = usize::try_from(*id)
-                    .ok()
-                    .and_then(|id| self.data.get(id..))
-                    .ok_or_else(|| anyhow::format_err!("No string with id {id}"))?;
-                Ok(Some(CStr::from_bytes_until_nul(bytes)?.to_bytes()))
-            }
+            StringRef::Id(id) => self.id_bytes(*id),
             StringRef::Temp(lit) => Ok(lit.as_bytes()),
         }
+    }
+
+    /// The bytes of the string in the string lump with ID `id`. The null string is `None`.
+    pub(crate) fn id_bytes(&self, id: i32) -> anyhow::Result<Option<&[u8]>> {
+        if id == 0 {
+            return Ok(None);
+        }
+
+        let bytes = usize::try_from(id)
+            .ok()
+            .and_then(|id| self.data.get(id..))
+            .ok_or_else(|| anyhow::format_err!("No string with id {id}"))?;
+        Ok(Some(CStr::from_bytes_until_nul(bytes)?.to_bytes()))
     }
 }
 
@@ -389,7 +395,9 @@ impl PartialEq for VmFunctionRef {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Ptr(lhs), Self::Ptr(rhs)) => lhs == rhs,
-            (Self::Extern(lhs), Self::Extern(rhs)) => lhs.dyn_eq(&**rhs),
+            // Compare the functions themselves: `lhs.dyn_eq` would compare the `Arc`, which is
+            // never equal to the function that `rhs` points to.
+            (Self::Extern(lhs), Self::Extern(rhs)) => **lhs == **rhs,
             _ => false,
         }
     }

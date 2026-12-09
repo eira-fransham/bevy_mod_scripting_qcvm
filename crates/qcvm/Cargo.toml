@@ -30,12 +30,26 @@ tracing.workspace = true
 
 bevy_reflect = { workspace = true, optional = true }
 
+cranelift-codegen = { workspace = true, optional = true }
+cranelift-frontend = { workspace = true, optional = true }
+cranelift-jit = { workspace = true, optional = true }
+cranelift-module = { workspace = true, optional = true }
+cranelift-native = { workspace = true, optional = true }
+
 [features]
 default = []
 reflect = ["dep:bevy_reflect"]
 # Logs every executed statement at `debug` level. This is off by default as even when the log level
 # is filtered out, checking it for every statement is measurable.
 trace-ops = []
+# An optional Cranelift-based JIT backend, see `qcvm::Backend::Jit`.
+jit = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-jit",
+    "dep:cranelift-module",
+    "dep:cranelift-native",
+]
 
 [dev-dependencies]
 criterion = "0.8"

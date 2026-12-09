@@ -1,4 +1,7 @@
 //! Tests for the VM, using hand-assembled programs.
+//!
+//! With the `jit` feature, these run twice: as `tests` with the interpreter, and as `jit_tests`
+//! with the JIT (see [`test_backend`]).
 
 use std::{
     ffi::{CStr, CString},
@@ -21,10 +24,29 @@ use crate::{
         functions::{ArgSize, FunctionBody, FunctionRegistry, Statement},
         globals::GlobalRegistry,
     },
-    userdata::{AddrError, Context, EntityHandle, FnCall, Function, QcType},
+    userdata::{
+        AddrError, Context, EntityHandle, ErasedContext, ErasedFunction, FnCall, Function, QcType,
+    },
 };
 
 use Opcode as O;
+
+/// The backend that these tests run with.
+fn test_backend() -> crate::Backend {
+    if module_path!().ends_with("jit_tests") {
+        crate::Backend::Jit
+    } else {
+        crate::Backend::Interpreter
+    }
+}
+
+/// The options that these tests run with by default.
+fn test_options() -> VmOptions {
+    VmOptions {
+        backend: test_backend(),
+        ..VmOptions::default()
+    }
+}
 
 // Program builder =================================================================================
 
@@ -262,7 +284,9 @@ impl Program {
         self.build_with(VmOptions::default())
     }
 
-    fn build_with(mut self, options: VmOptions) -> QcVm {
+    /// Builds the program with `options`, using the backend under test.
+    fn build_with(mut self, mut options: VmOptions) -> QcVm {
+        options.backend = test_backend();
         // Make sure that the locals (and the arguments of functions without locals, which come
         // after them) are inside the globals lump.
         let end = self.next_local + 3 * MAX_ARGS as u16;
@@ -295,9 +319,7 @@ fn read_vector(vm: &QcVm, addr: u16) -> [f32; 3] {
 }
 
 fn set_entity(vm: &QcVm, addr: u16, id: u64) {
-    vm.progs
-        .globals
-        .set_value(addr.into(), VmScalar::Entity(NonZero::new(id)))
+    vm.set_global_scalar(addr.into(), VmScalar::Entity(NonZero::new(id)))
         .unwrap();
 }
 
@@ -381,6 +403,12 @@ struct TestContext {
     states: Vec<(f32, Value)>,
     /// Values passed to the `record` builtin.
     recorded: Vec<Value>,
+    /// How many times host fields were read and written (see [`EntityHandle::get`] and
+    /// [`EntityHandle::set`]).
+    host_gets: std::cell::Cell<usize>,
+    host_sets: usize,
+    /// The value of `float_field` of entity 1 when each `OP_STATE` ran.
+    state_saw: Vec<Value>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -433,6 +461,7 @@ impl EntityHandle for TestEnt {
         context: &TestContext,
         field: TestFieldAddr,
     ) -> Result<Value, AddrError<TestError>> {
+        context.host_gets.set(context.host_gets.get() + 1);
         let (root, component) = field.vector_field_or_scalar();
         let component = (root != field).then_some(component);
         Ok(get_field(
@@ -450,6 +479,7 @@ impl EntityHandle for TestEnt {
         field: TestFieldAddr,
         value: Value,
     ) -> Result<(), AddrError<TestError>> {
+        context.host_sets += 1;
         let (root, component) = field.vector_field_or_scalar();
         let component = (root != field).then_some(component);
         set_field(
@@ -620,6 +650,18 @@ impl Context for TestContext {
                         .unwrap()
                 }),
                 b"hello" => builtin(&[], |_, _| Value::try_from("hello").unwrap()),
+                // Records what the host has stored in `float_field` of entity 1.
+                b"peek" => builtin(&[], |ctx, _| {
+                    let value = get_field(&ctx.fields, 1, "float_field", Type::Float, None);
+                    ctx.recorded.push(value);
+                    Value::Void
+                }),
+                // Stores 100 in `float_field` of entity 1, from the host.
+                b"poke" => builtin(&[], |ctx, _| {
+                    let key = (1, "float_field".to_owned());
+                    ctx.fields.insert(key, Value::Float(100.));
+                    Value::Void
+                }),
                 // Records the builtin number it was declared with.
                 name if name.starts_with(b"which") => {
                     let number = def.builtin_number().expect("builtins have numbers") as f32;
@@ -647,6 +689,8 @@ impl Context for TestContext {
     }
 
     fn state(&mut self, frame: f32, think_fn: Value) -> anyhow::Result<()> {
+        let saw = get_field(&self.fields, 1, "float_field", Type::Float, None);
+        self.state_saw.push(saw);
         self.states.push((frame, think_fn));
         Ok(())
     }
@@ -1092,6 +1136,42 @@ fn function_identity_survives_the_host() {
     assert_eq!(read_float(&vm, eq), 1.);
 }
 
+/// Functions provided by the host compare equal to themselves, and only to themselves.
+#[test]
+fn extern_function_equality() {
+    let mut p = Program::new();
+    let [f1, f2, f3] =
+        ["f1", "f2", "f3"].map(|name| p.global(name, VmScalarType::Function, &[[0; 4]]));
+    let outs = (0..4)
+        .map(|i| p.float(&format!("out{i}"), -1.))
+        .collect::<Vec<_>>();
+    let main = p.function("main", &[], 0, |_| {
+        vec![
+            stmt(O::EqFnc, f1, f2, outs[0]),
+            stmt(O::NeFnc, f1, f2, outs[1]),
+            stmt(O::EqFnc, f1, f3, outs[2]),
+            stmt(O::NeFnc, f1, f3, outs[3]),
+            stmt(O::Done, 0, 0, 0),
+        ]
+    });
+    let vm = p.build();
+
+    let a: Arc<dyn crate::userdata::ErasedFunction> = builtin(&[], |_, _| Value::Void);
+    let b: Arc<dyn crate::userdata::ErasedFunction> = builtin(&[], |_, _| Value::Void);
+    assert_eq!(Value::from(a.clone()), Value::from(a.clone()));
+    assert_ne!(Value::from(a.clone()), Value::from(b.clone()));
+
+    vm.set_global(f1, a.clone().into()).unwrap();
+    vm.set_global(f2, a.into()).unwrap();
+    vm.set_global(f3, b.into()).unwrap();
+    run(&vm, &mut TestContext::default(), main).unwrap();
+
+    let expected = [1., 0., 0., 1.];
+    for (i, expected) in expected.into_iter().enumerate() {
+        assert_eq!(read_float(&vm, outs[i]), expected, "out{i}");
+    }
+}
+
 #[test]
 fn null_function() {
     let mut p = Program::new();
@@ -1519,6 +1599,11 @@ fn nested_calls() {
 
 #[test]
 fn runaway_loop() {
+    // The JIT doesn't limit the number of statements run.
+    if test_backend() == crate::Backend::Jit {
+        return;
+    }
+
     let p = Program::new();
     let (_, result) = run_main(
         p,
@@ -1534,6 +1619,11 @@ fn runaway_loop() {
 /// loop.
 #[test]
 fn max_statements_option() {
+    // The JIT doesn't limit the number of statements run.
+    if test_backend() == crate::Backend::Jit {
+        return;
+    }
+
     let run_with_limit = |max_statements: u32| {
         let mut p = Program::new();
         let main = p.function("main", &[], 0, |_| {
@@ -1549,7 +1639,10 @@ fn max_statements_option() {
     };
 
     let error = format!("{:#}", run_with_limit(10).unwrap_err());
-    assert!(error.contains("runaway loop error: more than 10 statements"), "{error}");
+    assert!(
+        error.contains("runaway loop error: more than 10 statements"),
+        "{error}"
+    );
     run_with_limit(100).unwrap();
 }
 
@@ -1653,7 +1746,7 @@ fn real_progs_vm() -> Option<QcVm> {
         return None;
     };
     let bytes = std::fs::read(path).unwrap();
-    Some(QcVm::load(std::io::Cursor::new(bytes), &TEST_DEFS).unwrap())
+    Some(QcVm::load_with_options(std::io::Cursor::new(bytes), &TEST_DEFS, test_options()).unwrap())
 }
 
 /// Loads a real `progs.dat` (see [`real_progs_vm`]) and runs `main`.
@@ -2368,4 +2461,898 @@ fn real_progs_untyped_globals_convert() {
 
     eprintln!("Checked {} untyped globals", checked.len());
     assert!(errors.is_empty(), "{errors:#?}");
+}
+
+/// Selecting the JIT without the `jit` feature fails to load, rather than silently interpreting.
+#[cfg(not(feature = "jit"))]
+#[test]
+fn jit_backend_requires_the_feature() {
+    let progs = include_bytes!("../benches/fixtures/bench.dat");
+    let err = QcVm::load_with_options(
+        std::io::Cursor::new(&progs[..]),
+        &crate::BuiltinListDefs(&[]),
+        VmOptions {
+            backend: crate::Backend::Jit,
+            ..VmOptions::default()
+        },
+    )
+    .unwrap_err();
+
+    assert!(err.to_string().contains("`jit` feature"), "{err:#}");
+}
+
+/// Runs `main` with `body`, which must fail, and returns the error.
+fn main_error(body: impl FnOnce(&mut Program) -> Vec<Statement>) -> String {
+    let mut p = Program::new();
+    let body = body(&mut p);
+    let (_, result) = run_main(p, body, &mut TestContext::default());
+    format!("{:#}", result.expect_err("malformed progs should fail"))
+}
+
+/// A named test case: the expected error, and a function that builds the body of `main`.
+type MalformedCase = (
+    &'static str,
+    &'static str,
+    fn(&mut Program) -> Vec<Statement>,
+);
+
+/// Malformed statements are errors (never crashes) under every backend.
+#[test]
+fn malformed_statements() {
+    let cases: [MalformedCase; _] = [
+        (
+            "negative operand",
+            "number too small to fit in target type",
+            |p| {
+                let x = p.float("x", 1.);
+                vec![stmt(O::AddF, 0xffff, x, x), stmt(O::Done, 0, 0, 0)]
+            },
+        ),
+        (
+            "operand past the end",
+            "Global 30000 is out of range",
+            |p| {
+                let x = p.float("x", 1.);
+                vec![stmt(O::AddF, 30000, x, x), stmt(O::Done, 0, 0, 0)]
+            },
+        ),
+        ("store past the end", "Global 30000 is out of range", |p| {
+            let x = p.float("x", 1.);
+            vec![stmt(O::AddF, x, x, 30000), stmt(O::Done, 0, 0, 0)]
+        }),
+        (
+            "jump past the end",
+            "Out-of-bounds instruction access",
+            |_| vec![jump(O::Goto, 0, 1000), stmt(O::Done, 0, 0, 0)],
+        ),
+        (
+            "jump before the start",
+            "Out-of-bounds instruction access",
+            |_| vec![jump(O::Goto, 0, -1000), stmt(O::Done, 0, 0, 0)],
+        ),
+        (
+            "conditional jump past the end",
+            "Out-of-bounds instruction access",
+            |p| {
+                let x = p.float("x", 1.);
+                vec![jump(O::If, x, 1000), stmt(O::Done, 0, 0, 0)]
+            },
+        ),
+        (
+            "falling off the end",
+            "Out-of-bounds instruction access",
+            |p| {
+                let x = p.float("x", 1.);
+                vec![stmt(O::AddF, x, x, x)]
+            },
+        ),
+        (
+            "zero offset goto",
+            "Tried to jump with an offset of 0",
+            |_| vec![jump(O::Goto, 0, 0), stmt(O::Done, 0, 0, 0)],
+        ),
+        ("zero offset if", "Tried to jump with an offset of 0", |p| {
+            let x = p.float("x", 1.);
+            vec![jump(O::If, x, 0), stmt(O::Done, 0, 0, 0)]
+        }),
+        ("bad function index", "NULL function (1000)", |p| {
+            let f = p.function_ptr(1000);
+            vec![stmt(O::Call0, f, 0, 0), stmt(O::Done, 0, 0, 0)]
+        }),
+        ("negative function index", "NULL function (-5)", |p| {
+            let f = p.function_ptr(-5);
+            vec![stmt(O::Call0, f, 0, 0), stmt(O::Done, 0, 0, 0)]
+        }),
+        ("nonzero arg3 to store_v", "Nonzero arg3 to STORE_V", |p| {
+            let v = p.vector("v", [1., 2., 3.]);
+            vec![stmt(O::StoreV, v, v, 1), stmt(O::Done, 0, 0, 0)]
+        }),
+        ("float operand of the wrong type", "ScalarCastError", |p| {
+            let s = p.string("s", "hello");
+            vec![stmt(O::AddF, s, s, s), stmt(O::Done, 0, 0, 0)]
+        }),
+    ];
+
+    for (name, expected, body) in cases {
+        let error = main_error(body);
+        assert!(error.contains(expected), "{name}: {error}");
+        assert!(error.contains("in main"), "{name}: {error}");
+    }
+}
+
+/// A program whose `main` calls `bump`, which adds one (via a local) to the global `x`, which
+/// starts as `initial`. Returns the program, the address of `x` and the index of `main`.
+fn bump_program(initial: f32, op: Opcode) -> (Program, u16, i32) {
+    let mut p = Program::new();
+    let x = p.float("x", initial);
+    let one = p.float("one", 1.);
+    let bump_ptr = p.function_ptr(1);
+    let bump = p.function("bump", &[], 1, |local| {
+        vec![
+            stmt(op, x, one, local),
+            stmt(O::StoreF, local, x, 0),
+            stmt(O::Done, 0, 0, 0),
+        ]
+    });
+    assert_eq!(bump, 1);
+    let main = p.function("main", &[], 0, |_| {
+        vec![stmt(O::Call0, bump_ptr, 0, 0), stmt(O::Done, 0, 0, 0)]
+    });
+    (p, x, main)
+}
+
+/// VMs loaded from the same `progs.dat` can share compiled code, each with its own globals.
+#[test]
+fn compiled_code_is_shared() {
+    let (p, x, main) = bump_program(1., O::AddF);
+    let first = p.build();
+    first.prepare().unwrap();
+    let Some(code) = first.compiled() else {
+        // The interpreter never compiles anything.
+        assert_eq!(test_backend(), crate::Backend::Interpreter);
+        return;
+    };
+
+    // Initial values aren't part of the code, so a `progs.dat` that only differs in them can
+    // share it too.
+    let (p, _, _) = bump_program(10., O::AddF);
+    let second = p.build();
+    assert!(second.prepare_with(&code).unwrap());
+    // Already prepared.
+    assert!(!second.prepare_with(&code).unwrap());
+
+    run(&first, &mut TestContext::default(), main).unwrap();
+    assert_eq!(read_float(&first, x), 2.);
+    assert_eq!(read_float(&second, x), 10.);
+
+    // The code outlives the VM that compiled it.
+    drop((first, code));
+    run(&second, &mut TestContext::default(), main).unwrap();
+    run(&second, &mut TestContext::default(), main).unwrap();
+    assert_eq!(read_float(&second, x), 12.);
+}
+
+/// Compiled code is only reused by VMs that it was compiled for. Others compile their own.
+#[test]
+fn compiled_code_requires_matching_progs() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<crate::CompiledProgs>();
+
+    let (p, _, _) = bump_program(1., O::AddF);
+    let vm = p.build();
+    vm.prepare().unwrap();
+    let Some(code) = vm.compiled() else {
+        assert_eq!(test_backend(), crate::Backend::Interpreter);
+        return;
+    };
+
+    // Different statements.
+    let (p, x, main) = bump_program(1., O::SubF);
+    let other = p.build();
+    assert!(!other.prepare_with(&code).unwrap());
+    run(&other, &mut TestContext::default(), main).unwrap();
+    assert_eq!(read_float(&other, x), 0.);
+
+    // Different options.
+    let (p, _, _) = bump_program(1., O::AddF);
+    let other = p.build_with(VmOptions {
+        max_statements: std::num::NonZeroU32::new(1234).unwrap(),
+        ..VmOptions::default()
+    });
+    assert!(!other.prepare_with(&code).unwrap());
+
+    // Different host globals, including after the code was reused.
+    let (p, x, _) = bump_program(1., O::AddF);
+    let mut other = p.build();
+    assert!(other.prepare_with(&code).unwrap());
+    other.add_host_globals([x]);
+    assert!(!other.prepare_with(&code).unwrap());
+    let (p, x, _) = bump_program(1., O::AddF);
+    let mut other = p.build();
+    other.add_host_globals([x]);
+    assert!(!other.prepare_with(&code).unwrap());
+}
+
+/// VMs that share compiled code can run it on several threads at once.
+#[test]
+fn shared_code_runs_concurrently() {
+    let (p, x, main) = bump_program(0., O::AddF);
+    let first = p.build();
+    first.prepare().unwrap();
+    let Some(code) = first.compiled() else {
+        assert_eq!(test_backend(), crate::Backend::Interpreter);
+        return;
+    };
+    let vms = std::iter::once(first)
+        .chain((0..3).map(|_| {
+            let vm = bump_program(0., O::AddF).0.build();
+            assert!(vm.prepare_with(&code).unwrap());
+            vm
+        }))
+        .collect::<Vec<_>>();
+
+    std::thread::scope(|s| {
+        for vm in &vms {
+            s.spawn(move || {
+                for _ in 0..1000 {
+                    run(vm, &mut TestContext::default(), main).unwrap();
+                }
+            });
+        }
+    });
+    for vm in &vms {
+        assert_eq!(read_float(vm, x), 1000.);
+    }
+}
+
+// Host access cache ===============================================================================
+
+fn cached_options() -> VmOptions {
+    VmOptions {
+        cache_host_access: true,
+        ..VmOptions::default()
+    }
+}
+
+/// With [`VmOptions::cache_host_access`], stores reach the host when a builtin is called and when
+/// the call returns, and loads of cached fields don't ask the host.
+#[test]
+fn access_cache_defers_stores_until_builtins() {
+    for cache in [false, true] {
+        let mut p = Program::new();
+        let ent = p.entity("ent");
+        let float_field = p.field("float_field", VmScalarType::Float);
+        let peek = p.builtin("peek", &[]);
+        let peek_ptr = p.function_ptr(peek);
+        let three = p.float("three", 3.);
+        let five = p.float("five", 5.);
+        let loaded = p.float("loaded", 0.);
+        let ptr = 900;
+
+        let main = p.function("main", &[], 0, |_| {
+            vec![
+                stmt(O::Address, ent, float_field, ptr),
+                stmt(O::StorePF, three, ptr, 0),
+                stmt(O::LoadF, ent, float_field, loaded),
+                stmt(O::Call0, peek_ptr, 0, 0),
+                stmt(O::StorePF, five, ptr, 0),
+                stmt(O::Done, 0, 0, 0),
+            ]
+        });
+        let options = match cache {
+            true => cached_options(),
+            false => VmOptions::default(),
+        };
+        let vm = p.build_with(options);
+        set_entity(&vm, ent, 1);
+
+        let mut ctx = TestContext::default();
+        run(&vm, &mut ctx, main).unwrap();
+
+        assert_eq!(read_float(&vm, loaded), 3., "cache: {cache}");
+        assert_eq!(ctx.recorded, [Value::Float(3.)], "cache: {cache}");
+        assert_eq!(ctx.fields[&(1, "float_field".into())], Value::Float(5.));
+        assert_eq!(ctx.host_sets, 2, "cache: {cache}");
+        // The load after the store doesn't ask the host.
+        let gets = if cache { 0 } else { 1 };
+        assert_eq!(ctx.host_gets.get(), gets, "cache: {cache}");
+    }
+}
+
+/// QuakeC sees what a builtin stored, rather than what it had cached before the builtin.
+#[test]
+fn access_cache_sees_stores_by_builtins() {
+    let mut p = Program::new();
+    let ent = p.entity("ent");
+    let float_field = p.field("float_field", VmScalarType::Float);
+    let poke = p.builtin("poke", &[]);
+    let poke_ptr = p.function_ptr(poke);
+    let before = p.float("before", -1.);
+    let after = p.float("after", -1.);
+
+    let main = p.function("main", &[], 0, |_| {
+        vec![
+            stmt(O::LoadF, ent, float_field, before),
+            stmt(O::Call0, poke_ptr, 0, 0),
+            stmt(O::LoadF, ent, float_field, after),
+            stmt(O::Done, 0, 0, 0),
+        ]
+    });
+    let vm = p.build_with(cached_options());
+    set_entity(&vm, ent, 1);
+
+    let mut ctx = TestContext::default();
+    run(&vm, &mut ctx, main).unwrap();
+    assert_eq!(read_float(&vm, before), 0.);
+    assert_eq!(read_float(&vm, after), 100.);
+}
+
+/// A vector field and its components share cache entries, and a vector stored whole reaches the
+/// host as one store.
+#[test]
+fn access_cache_vector_components_alias() {
+    let mut p = Program::new();
+    let ent = p.entity("ent");
+    let _float_field = p.field("float_field", VmScalarType::Float);
+    let vector_field = p.field("vector_field", VmType::Vector);
+    let vector_field_y = p.field_ref("vector_field_y", 2);
+    let vector = p.vector("vector", [1., 2., 3.]);
+    let seven = p.float("seven", 7.);
+    let loaded_y = p.float("loaded_y", 0.);
+    let loaded_v = p.vector("loaded_v", [0.; 3]);
+    let ptr = 900;
+
+    let main = p.function("main", &[], 0, |_| {
+        vec![
+            stmt(O::Address, ent, vector_field, ptr),
+            stmt(O::StorePV, vector, ptr, 0),
+            stmt(O::LoadF, ent, vector_field_y, loaded_y),
+            stmt(O::Address, ent, vector_field_y, ptr),
+            stmt(O::StorePF, seven, ptr, 0),
+            stmt(O::LoadV, ent, vector_field, loaded_v),
+            stmt(O::Done, 0, 0, 0),
+        ]
+    });
+    let vm = p.build_with(cached_options());
+    set_entity(&vm, ent, 1);
+
+    let mut ctx = TestContext::default();
+    run(&vm, &mut ctx, main).unwrap();
+
+    assert_eq!(read_float(&vm, loaded_y), 2.);
+    assert_eq!(read_vector(&vm, loaded_v), [1., 7., 3.]);
+    assert_eq!(
+        ctx.fields[&(1, "vector_field".into())],
+        Value::Vector([1., 7., 3.].into())
+    );
+    assert_eq!(ctx.host_gets.get(), 0);
+    assert_eq!(ctx.host_sets, 1);
+}
+
+/// `OP_STATE` sees the stores before it.
+#[test]
+fn access_cache_flushes_before_state() {
+    let mut p = Program::new();
+    let ent = p.entity("ent");
+    let float_field = p.field("float_field", VmScalarType::Float);
+    let frame = p.float("frame", 4.);
+    let think = p.function("think", &[], 0, |_| vec![stmt(O::Done, 0, 0, 0)]);
+    let think_ptr = p.function_ptr(think);
+    let ptr = 900;
+
+    let main = p.function("main", &[], 0, |_| {
+        vec![
+            stmt(O::Address, ent, float_field, ptr),
+            stmt(O::StorePF, frame, ptr, 0),
+            stmt(O::State, frame, think_ptr, 0),
+            stmt(O::Done, 0, 0, 0),
+        ]
+    });
+    let vm = p.build_with(cached_options());
+    set_entity(&vm, ent, 1);
+
+    let mut ctx = TestContext::default();
+    run(&vm, &mut ctx, main).unwrap();
+    assert_eq!(ctx.state_saw, [Value::Float(4.)]);
+}
+
+/// Stores made before an error still reach the host.
+#[test]
+fn access_cache_flushes_on_error() {
+    let mut p = Program::new();
+    let ent = p.entity("ent");
+    let float_field = p.field("float_field", VmScalarType::Float);
+    let null_ptr = p.function_ptr(0);
+    let six = p.float("six", 6.);
+    let ptr = 900;
+
+    let main = p.function("main", &[], 0, |_| {
+        vec![
+            stmt(O::Address, ent, float_field, ptr),
+            stmt(O::StorePF, six, ptr, 0),
+            stmt(O::Call0, null_ptr, 0, 0),
+            stmt(O::Done, 0, 0, 0),
+        ]
+    });
+    let vm = p.build_with(cached_options());
+    set_entity(&vm, ent, 1);
+
+    let mut ctx = TestContext::default();
+    run(&vm, &mut ctx, main).unwrap_err();
+    assert_eq!(ctx.fields[&(1, "float_field".into())], Value::Float(6.));
+}
+
+/// QuakeC called from a builtin sees the stores made before the builtin, and the caller sees the
+/// stores made by it.
+#[test]
+fn access_cache_nested_calls() {
+    let mut p = Program::new();
+    let ent = p.entity("ent");
+    let float_field = p.field("float_field", VmScalarType::Float);
+    let callback = p.builtin("callback", &[ArgSize::Scalar, ArgSize::Scalar]);
+    let callback_ptr = p.function_ptr(callback);
+    let record = p.builtin("record", &[ArgSize::Scalar]);
+    let record_ptr = p.function_ptr(record);
+    let two = p.float("two", 2.);
+    let loaded = p.float("loaded", 0.);
+    let ptr = 900;
+
+    // Records `float_field`, then doubles it.
+    let inner = p.function("inner", &[ArgSize::Scalar], 2, |locals| {
+        let tmp = locals + 1;
+        vec![
+            stmt(O::LoadF, ent, float_field, tmp),
+            stmt(O::StoreF, tmp, 4, 0),
+            stmt(O::Call1, record_ptr, 0, 0),
+            stmt(O::LoadF, ent, float_field, tmp),
+            stmt(O::MulF, tmp, two, tmp),
+            stmt(O::Address, ent, float_field, ptr),
+            stmt(O::StorePF, tmp, ptr, 0),
+            stmt(O::Done, 0, 0, 0),
+        ]
+    });
+    let inner_ptr = p.function_ptr(inner);
+
+    let main = p.function("main", &[], 0, |_| {
+        vec![
+            stmt(O::Address, ent, float_field, ptr),
+            stmt(O::StorePF, two, ptr, 0),
+            stmt(O::StoreFnc, inner_ptr, 4, 0),
+            stmt(O::StoreF, two, 7, 0),
+            stmt(O::Call2, callback_ptr, 0, 0),
+            stmt(O::LoadF, ent, float_field, loaded),
+            stmt(O::Done, 0, 0, 0),
+        ]
+    });
+    let vm = p.build_with(cached_options());
+    set_entity(&vm, ent, 1);
+
+    let mut ctx = TestContext::default();
+    run(&vm, &mut ctx, main).unwrap();
+    assert_eq!(ctx.recorded, [Value::Float(2.)]);
+    assert_eq!(read_float(&vm, loaded), 4.);
+    assert_eq!(ctx.fields[&(1, "float_field".into())], Value::Float(4.));
+}
+
+// Erased builtins =================================================================================
+
+type ErasedBody = dyn Fn(FnCall<'_>) -> anyhow::Result<Value> + Send + Sync;
+
+/// A builtin implementing [`ErasedFunction`] directly, so that it can opt out of the host's
+/// context with [`ErasedFunction::dyn_needs_host`].
+struct ErasedTestFn {
+    signature: Vec<Type>,
+    needs_host: bool,
+    body: Box<ErasedBody>,
+}
+
+impl PartialEq for ErasedTestFn {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl fmt::Debug for ErasedTestFn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ErasedTestFn")
+            .field("signature", &self.signature)
+            .finish_non_exhaustive()
+    }
+}
+
+impl QcType for ErasedTestFn {
+    fn type_(&self) -> Type {
+        Type::Function
+    }
+
+    fn is_null(&self) -> bool {
+        false
+    }
+}
+
+impl ErasedFunction for ErasedTestFn {
+    fn dyn_signature(&self) -> anyhow::Result<ArrayVec<Type, MAX_ARGS>> {
+        Ok(self.signature.iter().copied().collect())
+    }
+
+    fn dyn_needs_host(&self) -> bool {
+        self.needs_host
+    }
+
+    fn dyn_call(&self, context: FnCall<'_>) -> anyhow::Result<Value> {
+        (self.body)(context)
+    }
+}
+
+fn erased_builtin(
+    signature: &[Type],
+    needs_host: bool,
+    body: impl Fn(FnCall<'_>) -> anyhow::Result<Value> + Send + Sync + 'static,
+) -> Arc<dyn ErasedFunction> {
+    Arc::new(ErasedTestFn {
+        signature: signature.to_vec(),
+        needs_host,
+        body: Box::new(body),
+    })
+}
+
+/// A host that resolves builtins to [`ErasedTestFn`]s by name, counting resolutions, and keeps
+/// its fields in a [`TestContext`].
+#[derive(Default)]
+struct ErasedTestContext {
+    inner: TestContext,
+    builtins: Vec<(&'static str, Arc<dyn ErasedFunction>)>,
+    resolutions: std::cell::Cell<usize>,
+    recorded: Vec<Value>,
+}
+
+impl ErasedTestContext {
+    fn with(builtins: Vec<(&'static str, Arc<dyn ErasedFunction>)>) -> Self {
+        Self {
+            builtins,
+            ..Self::default()
+        }
+    }
+
+    /// The host's own context, from a builtin's.
+    fn of<'a>(call: &'a mut FnCall<'_>) -> &'a mut Self {
+        call.context_mut()
+            .dyn_as_any_mut()
+            .and_then(|context| context.downcast_mut())
+            .expect("builtins that need the host get its own context")
+    }
+}
+
+impl ErasedContext for ErasedTestContext {
+    fn dyn_as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn dyn_builtin(&self, def: &crate::BuiltinDef) -> anyhow::Result<Arc<dyn ErasedFunction>> {
+        self.resolutions.set(self.resolutions.get() + 1);
+        let name = def.name.as_bytes().unwrap_or_default();
+        self.builtins
+            .iter()
+            .find(|(n, _)| n.as_bytes() == name)
+            .map(|(_, f)| f.clone())
+            .ok_or_else(|| anyhow::format_err!("no builtin {:?}", def.name))
+    }
+
+    fn dyn_entity_get(
+        &self,
+        erased_ent: EntityRef,
+        field: u16,
+        ty: Type,
+        entity_def: &EntityTypeDef,
+    ) -> anyhow::Result<Value, AddrError<anyhow::Error>> {
+        self.inner.dyn_entity_get(erased_ent, field, ty, entity_def)
+    }
+
+    fn dyn_entity_set(
+        &mut self,
+        erased_ent: EntityRef,
+        field: u16,
+        value: Value,
+        entity_def: &EntityTypeDef,
+    ) -> anyhow::Result<(), AddrError<anyhow::Error>> {
+        self.inner.dyn_entity_set(erased_ent, field, value, entity_def)
+    }
+
+    fn dyn_global(&self, def: u16, ty: Type) -> Result<Value, AddrError<anyhow::Error>> {
+        self.inner.dyn_global(def, ty)
+    }
+
+    fn dyn_set_global(&mut self, def: u16, value: Value) -> Result<(), AddrError<anyhow::Error>> {
+        self.inner.dyn_set_global(def, value)
+    }
+
+    fn dyn_global_type(&self, def: u16) -> Option<Type> {
+        self.inner.dyn_global_type(def)
+    }
+}
+
+/// A builtin that does nothing, without the host.
+fn nop() -> Arc<dyn ErasedFunction> {
+    erased_builtin(&[], false, |_| Ok(Value::Void))
+}
+
+/// With [`VmOptions::cache_builtins`], each builtin is resolved on its first call only, and
+/// reloading the program resolves it again.
+#[test]
+fn cache_builtins_resolves_once_per_load() {
+    for cache in [false, true] {
+        let build = || {
+            let mut p = Program::new();
+            let nop = p.builtin("nop", &[]);
+            let nop_ptr = p.function_ptr(nop);
+            let main = p.function("main", &[], 0, |_| {
+                vec![
+                    stmt(O::Call0, nop_ptr, 0, 0),
+                    stmt(O::Call0, nop_ptr, 0, 0),
+                    stmt(O::Call0, nop_ptr, 0, 0),
+                    stmt(O::Done, 0, 0, 0),
+                ]
+            });
+            let vm = p.build_with(VmOptions {
+                cache_builtins: cache,
+                ..VmOptions::default()
+            });
+            (vm, main)
+        };
+
+        let mut ctx = ErasedTestContext::with(vec![("nop", nop())]);
+        let (vm, main) = build();
+        vm.run(&mut ctx, main, ()).unwrap();
+        vm.run(&mut ctx, main, ()).unwrap();
+        let expected = if cache { 1 } else { 6 };
+        assert_eq!(ctx.resolutions.get(), expected, "cache: {cache}");
+
+        // A new load of the same program resolves builtins again.
+        let (vm, main) = build();
+        vm.run(&mut ctx, main, ()).unwrap();
+        let expected = if cache { 2 } else { 9 };
+        assert_eq!(ctx.resolutions.get(), expected, "cache: {cache}");
+    }
+}
+
+/// [`crate::userdata::BuiltinArgs`] reads arguments as the builtin's types, borrowing strings
+/// from the string lump (including suffixes of strings) and from the host.
+#[test]
+fn builtin_args_are_typed_and_borrowed() {
+    let probe = erased_builtin(
+        &[Type::String, Type::String, Type::Float, Type::Vector, Type::String],
+        true,
+        |call| {
+            let (args, mut call) = call.split();
+            let literal = args.string_bytes(0)?;
+            let suffix = args.string_bytes(1)?;
+            let float = args.float(2)?;
+            let vector = args.vector(3)?;
+            let null = args.string_bytes(4)?;
+            // Not passed.
+            let missing = args.float(7)?;
+
+            // The borrowed strings can be held while the context is used.
+            let ctx = ErasedTestContext::of(&mut call);
+            ctx.recorded.extend([
+                Value::String(literal.map(QcString::from_bytes_without_nul).unwrap_or_default()),
+                Value::String(suffix.map(QcString::from_bytes_without_nul).unwrap_or_default()),
+                Value::Float(float),
+                Value::Vector(vector),
+                Value::Float(null.is_none() as u8 as f32),
+                Value::Float(missing),
+                Value::Float(args.len() as f32),
+                Value::String(args.string(1)?),
+            ]);
+            Ok(Value::Void)
+        },
+    );
+
+    let mut p = Program::new();
+    let probe_index = p.builtin("probe", &[]);
+    let probe_ptr = p.function_ptr(probe_index);
+    let hello_id = p.string_id("hello");
+    let hello = p.string_with_id("hello", hello_id);
+    let llo = p.string_with_id("llo", hello_id + 2);
+    let half = p.float("half", 0.5);
+    let vector = p.vector("vector", [1., 2., 3.]);
+    let null = p.string_with_id("null", 0);
+    let main = p.function("main", &[], 0, |_| {
+        vec![
+            stmt(O::StoreS, hello, 4, 0),
+            stmt(O::StoreS, llo, 7, 0),
+            stmt(O::StoreF, half, 10, 0),
+            stmt(O::StoreV, vector, 13, 0),
+            stmt(O::StoreS, null, 16, 0),
+            stmt(O::Call5, probe_ptr, 0, 0),
+            stmt(O::Done, 0, 0, 0),
+        ]
+    });
+    let vm = p.build();
+
+    let mut ctx = ErasedTestContext::with(vec![("probe", probe.clone())]);
+    vm.run(&mut ctx, main, ()).unwrap();
+    assert_eq!(
+        ctx.recorded,
+        [
+            Value::String(cstring("hello")),
+            Value::String(cstring("llo")),
+            Value::Float(0.5),
+            Value::Vector([1., 2., 3.].into()),
+            Value::Float(1.),
+            Value::Float(0.),
+            Value::Float(5.),
+            Value::String(cstring("llo")),
+        ]
+    );
+
+    // Strings from the host are borrowed from the host's string.
+    ctx.recorded.clear();
+    vm.run_dynamic(
+        &mut ctx,
+        &*probe,
+        (
+            QcString::from("from host"),
+            QcString::from("too"),
+            2.,
+            glam::Vec3::X,
+            QcString::NULL,
+        ),
+    )
+    .unwrap();
+    assert_eq!(ctx.recorded[0], Value::String(cstring("from host")));
+    assert_eq!(ctx.recorded[1], Value::String(cstring("too")));
+    assert_eq!(ctx.recorded[4], Value::Float(1.));
+}
+
+/// With [`VmOptions::cache_host_access`], a builtin that doesn't need the host doesn't flush the
+/// cache, so QuakeC's loads after it are still served from the cache. One that needs the host
+/// sees every store before it.
+#[test]
+fn builtins_without_the_host_keep_the_access_cache() {
+    for needs_host in [false, true] {
+        let peek = erased_builtin(&[], needs_host, |mut call| {
+            if call_needs_host(&mut call) {
+                let ctx = ErasedTestContext::of(&mut call);
+                let value = get_field(&ctx.inner.fields, 1, "float_field", Type::Float, None);
+                ctx.recorded.push(value);
+            }
+            Ok(Value::Void)
+        });
+
+        let mut p = Program::new();
+        let ent = p.entity("ent");
+        let float_field = p.field("float_field", VmScalarType::Float);
+        let peek_index = p.builtin("peek", &[]);
+        let peek_ptr = p.function_ptr(peek_index);
+        let three = p.float("three", 3.);
+        let loaded = p.float("loaded", 0.);
+        let ptr = 900;
+        let main = p.function("main", &[], 0, |_| {
+            vec![
+                stmt(O::Address, ent, float_field, ptr),
+                stmt(O::StorePF, three, ptr, 0),
+                stmt(O::Call0, peek_ptr, 0, 0),
+                stmt(O::LoadF, ent, float_field, loaded),
+                stmt(O::Done, 0, 0, 0),
+            ]
+        });
+        let vm = p.build_with(cached_options());
+        set_entity(&vm, ent, 1);
+
+        let mut ctx = ErasedTestContext::with(vec![("peek", peek)]);
+        vm.run(&mut ctx, main, ()).unwrap();
+
+        assert_eq!(read_float(&vm, loaded), 3., "needs host: {needs_host}");
+        // Either way, the store reaches the host exactly once.
+        assert_eq!(ctx.inner.host_sets, 1, "needs host: {needs_host}");
+        assert_eq!(
+            ctx.inner.fields[&(1, "float_field".into())],
+            Value::Float(3.)
+        );
+        if needs_host {
+            // The builtin saw the store, and cleared the cache, so the load asked the host.
+            assert_eq!(ctx.recorded, [Value::Float(3.)]);
+            assert_eq!(ctx.inner.host_gets.get(), 1);
+        } else {
+            assert_eq!(ctx.inner.host_gets.get(), 0);
+        }
+    }
+}
+
+/// Whether the builtin was given the host's own context.
+fn call_needs_host(call: &mut FnCall<'_>) -> bool {
+    call.context_mut()
+        .dyn_as_any_mut()
+        .is_some_and(|context| context.is::<ErasedTestContext>())
+}
+
+/// A context that borrows its state rather than owning it, which it can't be downcast to.
+struct BorrowingContext<'a> {
+    inner: &'a mut TestContext,
+    builtin: Arc<dyn ErasedFunction>,
+    calls: &'a mut usize,
+}
+
+impl ErasedContext for BorrowingContext<'_> {
+    fn dyn_builtin(&self, _def: &crate::BuiltinDef) -> anyhow::Result<Arc<dyn ErasedFunction>> {
+        Ok(self.builtin.clone())
+    }
+
+    /// Runs its own builtins with its own type, which `dyn_call` couldn't.
+    fn dyn_call_builtin(
+        &mut self,
+        function: &dyn ErasedFunction,
+        args: crate::userdata::BuiltinArgs<'_>,
+    ) -> Option<anyhow::Result<Value>> {
+        (function as &dyn std::any::Any).downcast_ref::<ErasedTestFn>()?;
+        *self.calls += 1;
+        Some(Ok(Value::Float(args.len() as f32 + *self.calls as f32)))
+    }
+
+    fn dyn_entity_get(
+        &self,
+        erased_ent: EntityRef,
+        field: u16,
+        ty: Type,
+        entity_def: &EntityTypeDef,
+    ) -> anyhow::Result<Value, AddrError<anyhow::Error>> {
+        self.inner.dyn_entity_get(erased_ent, field, ty, entity_def)
+    }
+
+    fn dyn_entity_set(
+        &mut self,
+        erased_ent: EntityRef,
+        field: u16,
+        value: Value,
+        entity_def: &EntityTypeDef,
+    ) -> anyhow::Result<(), AddrError<anyhow::Error>> {
+        self.inner.dyn_entity_set(erased_ent, field, value, entity_def)
+    }
+
+    fn dyn_global(&self, def: u16, ty: Type) -> Result<Value, AddrError<anyhow::Error>> {
+        self.inner.dyn_global(def, ty)
+    }
+
+    fn dyn_set_global(&mut self, def: u16, value: Value) -> Result<(), AddrError<anyhow::Error>> {
+        self.inner.dyn_set_global(def, value)
+    }
+
+    fn dyn_global_type(&self, def: u16) -> Option<Type> {
+        self.inner.dyn_global_type(def)
+    }
+}
+
+/// A context that isn't `'static` calls its builtins itself (see
+/// [`ErasedContext::dyn_call_builtin`]), with or without the access cache in front of it.
+#[test]
+fn borrowing_contexts_call_their_own_builtins() {
+    for cache_host_access in [false, true] {
+        let mut p = Program::new();
+        let host = p.builtin("host", &[]);
+        let host_ptr = p.function_ptr(host);
+        let main = p.function("main", &[], 0, |_| {
+            vec![
+                stmt(O::Call0, host_ptr, 0, 0),
+                stmt(O::Call0, host_ptr, 0, 0),
+                // The return value of the last call.
+                stmt(O::Return, 1, 0, 0),
+            ]
+        });
+        let vm = p.build_with(VmOptions {
+            cache_host_access,
+            ..VmOptions::default()
+        });
+
+        let mut inner = TestContext::default();
+        let mut calls = 0;
+        let mut ctx = BorrowingContext {
+            inner: &mut inner,
+            builtin: erased_builtin(&[], true, |_| anyhow::bail!("called with `dyn_call`")),
+            calls: &mut calls,
+        };
+        let result = vm.run(&mut ctx, main, ()).unwrap();
+        assert_eq!(result.float().unwrap(), 2.);
+        assert_eq!(calls, 2, "cache_host_access: {cache_host_access}");
+    }
 }

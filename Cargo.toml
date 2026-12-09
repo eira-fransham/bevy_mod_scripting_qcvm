@@ -15,6 +15,7 @@ members = [
     "crates/qcvm-defs-quake1",
     "crates/qcvm-defs-csqc",
     "crates/run-qc",
+    "crates/bevy_qcvm_scripting",
 ]
 
 [workspace.package]
@@ -49,6 +50,12 @@ qcvm = { version = "0.5.0", path = "crates/qcvm" }
 
 bevy_reflect = "0.20"
 
+cranelift-codegen = "0.138"
+cranelift-frontend = "0.138"
+cranelift-jit = "0.138"
+cranelift-module = "0.138"
+cranelift-native = "0.138"
+
 [dependencies]
 hashbrown.workspace = true
 itertools.workspace = true
@@ -57,6 +64,7 @@ parking_lot.workspace = true
 bevy_reflect.workspace = true
 
 qcvm = { workspace = true, features = ["reflect"] }
+bevy_qcvm_scripting = { version = "0.5.0", path = "crates/bevy_qcvm_scripting" }
 
 bevy_ecs = "0.20"
 bevy_asset = "0.20"
@@ -71,6 +79,12 @@ bevy_mod_scripting_display = "0.24"
 bevy_mod_scripting_bindings = "0.24"
 bevy_mod_scripting_asset = "0.24"
 bevy_mod_scripting_world = "0.24"
+
+[features]
+default = []
+# Enables `qcvm`'s Cranelift JIT backend, selected with `qcvm::Backend::Jit` in
+# `QcVmConfig::with_options`.
+jit = ["qcvm/jit", "bevy_qcvm_scripting/jit"]
 
 [dev-dependencies]
 criterion = "0.8"

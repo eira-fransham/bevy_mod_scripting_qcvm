@@ -1,4 +1,8 @@
-use std::{fmt, ops::Range};
+use std::{
+    fmt,
+    ops::{Deref, Range},
+    sync::{Arc, OnceLock},
+};
 
 use crate::{FunctionRef, HashMap, QcString, Type};
 use arc_slice::ArcSlice;
@@ -150,7 +154,7 @@ pub struct QcFunctionBody {
     pub statements: ArcSlice<[Statement]>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FunctionBody {
     Progs(QcFunctionBody),
     Builtin,
@@ -322,6 +326,42 @@ pub struct FunctionRegistry {
     /// definition.
     builtins: Box<[Option<BuiltinDef>]>,
     by_name: HashMap<QcString, i32>,
+    /// The host functions that builtins resolved to, by index, if
+    /// [`VmOptions::cache_builtins`](crate::VmOptions::cache_builtins) is on. Shared by clones,
+    /// as they are of the same `progs.dat`.
+    resolved: Arc<[OnceLock<ResolvedBuiltin>]>,
+}
+
+/// A builtin that the host resolved to a function, along with its signature.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedBuiltin {
+    pub(crate) func: Arc<dyn crate::userdata::ErasedFunction>,
+    pub(crate) signature: ArrayVec<Type, MAX_ARGS>,
+}
+
+impl ResolvedBuiltin {
+    /// Resolves `func`'s signature.
+    pub(crate) fn new(func: Arc<dyn crate::userdata::ErasedFunction>) -> anyhow::Result<Self> {
+        let signature = func.dyn_signature()?;
+        Ok(Self { func, signature })
+    }
+}
+
+/// A [`ResolvedBuiltin`], either cached by the [`FunctionRegistry`] or resolved for one call.
+pub(crate) enum MaybeCached<'a> {
+    Cached(&'a ResolvedBuiltin),
+    Owned(ResolvedBuiltin),
+}
+
+impl Deref for MaybeCached<'_> {
+    type Target = ResolvedBuiltin;
+
+    fn deref(&self) -> &ResolvedBuiltin {
+        match self {
+            Self::Cached(resolved) => resolved,
+            Self::Owned(resolved) => resolved,
+        }
+    }
 }
 
 impl FunctionRegistry {
@@ -390,11 +430,45 @@ impl FunctionRegistry {
             .map(|def| def.clone().try_into_qc().err())
             .collect();
 
+        let resolved = by_index.iter().map(|_| OnceLock::new()).collect();
+
         Ok(Self {
             by_index,
             builtins,
             by_name,
+            resolved,
         })
+    }
+
+    /// The host function that the builtin `def` resolves to in `context`. With `cache`, the
+    /// first resolution of each builtin is kept and reused for every later call.
+    pub(crate) fn resolve_builtin<'a>(
+        &'a self,
+        cache: bool,
+        context: &dyn crate::userdata::ErasedContext,
+        def: &BuiltinDef,
+    ) -> anyhow::Result<MaybeCached<'a>> {
+        let resolve = || ResolvedBuiltin::new(context.dyn_builtin(def)?);
+
+        if !cache {
+            return Ok(MaybeCached::Owned(resolve()?));
+        }
+
+        let Some(cell) = usize::try_from(def.index)
+            .ok()
+            .and_then(|index| self.resolved.get(index))
+        else {
+            return Ok(MaybeCached::Owned(resolve()?));
+        };
+
+        if let Some(resolved) = cell.get() {
+            return Ok(MaybeCached::Cached(resolved));
+        }
+
+        let resolved = resolve()?;
+        // Another thread may have resolved it in the meantime; either is fine.
+        let _ = cell.set(resolved);
+        Ok(MaybeCached::Cached(cell.get().expect("just set")))
     }
 
     /// Get a function by either an index or a name.

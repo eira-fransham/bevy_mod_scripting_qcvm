@@ -27,8 +27,13 @@
 //!   and distinguishes the null string from other empty strings.
 //! - Functions defined by the `progs.dat` are references to a [`QcFunction`].
 //! - Field references are references to a [`QcField`].
+//!
+//! With the JIT backend (see [`qcvm::Backend::Jit`] and [`QcVmConfig::options`]), the code that a
+//! `progs.dat` compiles to is cached in the [`QcCompileCache`] resource, so that loading the same
+//! `progs.dat` again (e.g. when changing level) doesn't compile it again.
 
 #![deny(missing_docs)]
+#![forbid(unsafe_code)]
 
 use std::{
     any::{Any, TypeId},
@@ -41,7 +46,7 @@ use std::{
 };
 
 use bevy_ecs::{
-    component::{Component, ComponentId},
+    component::Component,
     entity::Entity,
     storage::SparseSetIndex as _,
     world::World,
@@ -73,6 +78,12 @@ use qcvm::{
 pub use qcvm;
 
 pub use qcvm::QcString;
+
+pub use bevy_qcvm_scripting::{
+    QcCompileCache, QcEntity, QcField, QcOwnedBy, QcVmEntities, QcWorldspawn, RemovedEntities,
+    vm_root,
+};
+use bevy_qcvm_scripting::prepare_vm;
 
 /// A function converting an arbitrary `PartialReflect` to a QuakeC value
 pub type ReflectToValue = fn(&dyn PartialReflect) -> Result<qcvm::Value, InteropError>;
@@ -133,21 +144,6 @@ pub struct QcVmConfig {
     /// What happens when QuakeC uses an entity that no longer exists. The default is strict; see
     /// [`RemovedEntities`].
     pub removed_entities: RemovedEntities,
-}
-
-/// What happens when QuakeC uses an entity that no longer exists (e.g. one that it removed, which
-/// it still has in a field or global). See [`QcVmConfig::removed_entities`].
-///
-/// Entities that belong to another VM are always an error, whatever this is.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum RemovedEntities {
-    /// Using a removed entity is an error.
-    #[default]
-    Error,
-    /// Quake's behavior, where removed entities stay valid (their edicts are only freed): their
-    /// fields read as zero, writes to them are dropped, and builtins that are passed one warn and
-    /// return zero without running (unless they take it as a [`MaybeRemoved`]).
-    Zero,
 }
 
 impl fmt::Debug for QcVmConfig {
@@ -227,24 +223,6 @@ impl QcFunction {
     }
 }
 
-/// A reference to an entity field (QuakeC's `.float` etc.), by its offset (see
-/// [`qcvm::FieldRef`]). This is e.g. the field argument of Quake's `find`.
-#[derive(Reflect, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[reflect(Clone, Debug, PartialEq, Hash, Default)]
-pub struct QcField(pub u16);
-
-impl From<QcField> for qcvm::FieldRef {
-    fn from(value: QcField) -> Self {
-        Self { offset: value.0 }
-    }
-}
-
-impl From<qcvm::FieldRef> for QcField {
-    fn from(value: qcvm::FieldRef) -> Self {
-        Self(value.offset)
-    }
-}
-
 /// An entity argument of a builtin that may have been removed.
 ///
 /// Under [`RemovedEntities::Zero`], builtins that are passed a removed entity aren't run and return
@@ -317,8 +295,6 @@ struct Magic {
 struct WorldCache {
     world: WorldGuard<'static>,
     magic: Magic,
-    qc_entity: ComponentId,
-    qc_worldspawn: ComponentId,
 }
 
 impl WorldCache {
@@ -332,31 +308,12 @@ impl WorldCache {
                 set: registry.magic_functions.set,
             }
         };
-        let component_id = |type_id: TypeId| {
-            world
-                .get_component_id(type_id)?
-                .ok_or_else(|| InteropError::unregistered_component_or_resource_type(type_id))
-        };
-        Ok(Self {
-            qc_entity: component_id(TypeId::of::<QcEntity>())?,
-            qc_worldspawn: component_id(TypeId::of::<QcWorldspawn>())?,
-            magic,
-            world,
-        })
+        Ok(Self { magic, world })
     }
 
-    /// A reference to `entity`'s `C`, which must be [`QcEntity`] or [`QcWorldspawn`].
-    fn component_ref<C: Component>(&self, entity: Entity) -> ReflectReference {
-        let type_id = TypeId::of::<C>();
-        let component_id = if type_id == TypeId::of::<QcEntity>() {
-            self.qc_entity
-        } else if type_id == TypeId::of::<QcWorldspawn>() {
-            self.qc_worldspawn
-        } else {
-            unreachable!("Only `QcEntity` and `QcWorldspawn` references are cached")
-        };
-        // SAFETY: `component_id` is the ID of `C`, as it was looked up by `C`'s `TypeId` above.
-        unsafe { ReflectReference::new_component_ref_by_id(entity, component_id, type_id) }
+    /// A reference to `entity`'s `C`.
+    fn component_ref<C: Component>(&self, entity: Entity) -> Result<ReflectReference, InteropError> {
+        ReflectReference::new_component_ref::<C>(entity, self.world.clone())
     }
 
     fn get<C: Component>(
@@ -364,7 +321,7 @@ impl WorldCache {
         entity: Entity,
         key: ScriptValue,
     ) -> Result<ScriptValue, InteropError> {
-        (self.magic.get)(FUNCTION_CALL_CONTEXT, self.component_ref::<C>(entity), key)
+        (self.magic.get)(FUNCTION_CALL_CONTEXT, self.component_ref::<C>(entity)?, key)
     }
 
     fn set<C: Component>(
@@ -375,7 +332,7 @@ impl WorldCache {
     ) -> Result<(), InteropError> {
         (self.magic.set)(
             FUNCTION_CALL_CONTEXT,
-            self.component_ref::<C>(entity),
+            self.component_ref::<C>(entity)?,
             key,
             value,
         )
@@ -389,6 +346,9 @@ struct BevyScriptContext {
     /// The caches of the VM that is running, which can't be replaced while it runs.
     caches: Arc<VmCaches>,
     world: std::cell::OnceCell<WorldCache>,
+    /// Entities that are known to belong to this VM (see [`check_owner`]), so that entities read
+    /// from fields and globals don't need to be checked again during this call.
+    owned: std::cell::RefCell<hashbrown::HashSet<Entity>>,
 }
 
 impl fmt::Debug for BevyScriptContext {
@@ -407,6 +367,7 @@ impl BevyScriptContext {
             caches: context.caches(),
             context,
             world: Default::default(),
+            owned: Default::default(),
         }
     }
 
@@ -433,7 +394,27 @@ impl BevyScriptContext {
 
     /// Converts a host value to QuakeC, using the cached world.
     fn to_qcvm(&self, value: &ScriptValue) -> Result<qcvm::Value, InteropError> {
-        bms_to_qcvm_in(value, &self.context, WorldSource::Cached(self.world()?))
+        let entity = match value {
+            ScriptValue::Reference(r)
+                if let ReflectBase::Component(entity, _) = *r.base.base_id()
+                    && r.base.type_id() == TypeId::of::<QcEntity>() =>
+            {
+                Some(entity)
+            }
+            _ => None,
+        };
+        if let Some(entity) = entity
+            && self.owned.borrow().contains(&entity)
+        {
+            return Ok(self.context.entity_value(entity));
+        }
+
+        let converted = bms_to_qcvm_in(value, &self.context, WorldSource::Cached(self.world()?))?;
+        if let Some(entity) = entity {
+            // Converting it checked that it belongs to this VM.
+            self.owned.borrow_mut().insert(entity);
+        }
+        Ok(converted)
     }
 
     /// Converts a QuakeC value for the host, using the cached world.
@@ -468,47 +449,6 @@ impl BevyScriptContext {
         erased
             .map(|bits| Entity::from_bits(bits.get()))
             .unwrap_or(self.context.worldspawn)
-    }
-}
-
-/// Marker component for individual entities controlled by QC
-#[derive(Component, Reflect, Default)]
-pub struct QcEntity;
-
-/// Marker component for the worldspawn entity of a QuakeC VM, where globals will be stored.
-///
-/// Worldspawn is the root of its VM: every other entity of the VM is [`QcOwnedBy`] it.
-#[derive(Component, Reflect, Default)]
-pub struct QcWorldspawn;
-
-/// The QuakeC VM that an entity belongs to, by its worldspawn.
-///
-/// Every [`QcEntity`] other than worldspawn itself must have this, and QuakeC can only access
-/// entities that belong to its own VM. Despawning a worldspawn despawns every entity that it owns.
-#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Eq)]
-#[relationship(relationship_target = QcVmEntities)]
-pub struct QcOwnedBy(pub Entity);
-
-/// The entities owned by a QuakeC VM's worldspawn (see [`QcOwnedBy`]).
-#[derive(Component, Debug, Default)]
-#[relationship_target(relationship = QcOwnedBy, linked_spawn)]
-pub struct QcVmEntities(Vec<Entity>);
-
-impl QcVmEntities {
-    /// The entities owned by the VM, in no particular order.
-    pub fn iter(&self) -> impl Iterator<Item = Entity> + '_ {
-        self.0.iter().copied()
-    }
-}
-
-/// The worldspawn of the QuakeC VM that `entity` belongs to: `entity` itself for worldspawns, and
-/// the target of [`QcOwnedBy`] for other entities. Entities that don't belong to a VM return `None`.
-pub fn vm_root(world: &World, entity: Entity) -> Option<Entity> {
-    let entity_ref = world.get_entity(entity).ok()?;
-    if entity_ref.contains::<QcWorldspawn>() {
-        Some(entity)
-    } else {
-        entity_ref.get::<QcOwnedBy>().map(|owner| owner.0)
     }
 }
 
@@ -792,6 +732,28 @@ impl BevyScriptContext {
         ))
     }
 
+    /// Returns `Ok` if `entity` was removed, as writes to removed entities are dropped, and
+    /// otherwise `error`, which writing `field` of `entity` failed with.
+    fn drop_removed_write(
+        &self,
+        entity: Entity,
+        field: &dyn fmt::Display,
+        error: AddrError<InteropError>,
+    ) -> Result<(), AddrError<anyhow::Error>> {
+        let removed = self.is_removed(entity).map_err(|e| AddrError::Other {
+            error: anyhow::format_err!("{e}"),
+        })?;
+        if !removed {
+            return Err(anyhow_addr_error(error));
+        }
+
+        // This used to be a warning, but vanilla Quake's `bubble_bob` writes to an entity after
+        // freeing it. Probably other functions in vanilla or other progs do it too, other engines
+        // ignore it.
+        debug!("Dropped a write to field {field} of removed entity {entity}");
+        Ok(())
+    }
+
     fn set_field_by_name(
         &mut self,
         entity: Entity,
@@ -813,6 +775,10 @@ impl BevyScriptContext {
 }
 
 impl ErasedContext for BevyScriptContext {
+    fn dyn_as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        Some(self)
+    }
+
     fn dyn_builtin(&self, def: &qcvm::BuiltinDef) -> anyhow::Result<Arc<dyn ErasedFunction>> {
         let slot = usize::try_from(def.index)
             .ok()
@@ -893,17 +859,22 @@ impl ErasedContext for BevyScriptContext {
         entity_def: &EntityTypeDef,
     ) -> Result<qcvm::Value, AddrError<anyhow::Error>> {
         let entity = self.entity(erased_ent);
-        if self.is_removed(entity).map_err(|e| AddrError::Other {
-            error: anyhow::format_err!("{e}"),
-        })? {
-            return Ok(qcvm::Value::zero(ty));
-        }
+        let removed = || {
+            self.is_removed(entity).map_err(|e| AddrError::Other {
+                error: anyhow::format_err!("{e}"),
+            })
+        };
 
-        let (key, _) = self
-            .field_key(field, ty, entity_def)
-            .map_err(anyhow_addr_error)?;
-        let value = interop_error_to_addr_error(self.magic_get::<QcEntity>(entity, key))
-            .map_err(anyhow_addr_error)?;
+        // Whether the entity was removed is only checked if the access fails, as it almost never
+        // was.
+        let value = self.field_key(field, ty, entity_def).and_then(|(key, _)| {
+            interop_error_to_addr_error(self.magic_get::<QcEntity>(entity, key))
+        });
+        let value = match value {
+            Ok(value) => value,
+            Err(_) if removed()? => return Ok(qcvm::Value::zero(ty)),
+            Err(e) => return Err(anyhow_addr_error(e)),
+        };
 
         self.to_qcvm(&value).map_err(|e| AddrError::Other {
             error: anyhow::format_err!("{e}"),
@@ -917,31 +888,29 @@ impl ErasedContext for BevyScriptContext {
         value: qcvm::Value,
         entity_def: &EntityTypeDef,
     ) -> Result<(), AddrError<anyhow::Error>> {
-        let (key, ty) = self
-            .field_key(field, lookup_type(&value), entity_def)
-            .map_err(anyhow_addr_error)?;
         let entity = self.entity(erased_ent);
-        if self.is_removed(entity).map_err(|e| AddrError::Other {
-            error: anyhow::format_err!("{e}"),
-        })? {
-            let name = match &key {
-                ScriptValue::String(name) => name.to_string(),
-                other => format!("{other:?}"),
-            };
-            // This used to be a warning, but vanilla Quake's `bubble_bob` writes to an
-            // entity after freeing it. Probably other functions in vanilla or other progs
-            // do it too, other engines ignore it.
-            debug!("Dropped a write to field {name} of removed entity {entity}");
-            return Ok(());
-        }
-        let value = self
-            .to_bms(&value.or_zero(ty))
-            .map_err(|e| AddrError::Other {
-                error: anyhow::format_err!("{e}"),
-            })?;
+        let (key, ty) = match self.field_key(field, lookup_type(&value), entity_def) {
+            Ok(found) => found,
+            Err(e) => return self.drop_removed_write(entity, &field, e),
+        };
+        let value = match self.to_bms(&value.or_zero(ty)) {
+            Ok(value) => value,
+            Err(error) => {
+                return self.drop_removed_write(entity, &field, AddrError::Other { error });
+            }
+        };
 
-        interop_error_to_addr_error(self.magic_set::<QcEntity>(entity, key, value))
-            .map_err(anyhow_addr_error)
+        // As for gets, whether the entity was removed is only checked if the access fails.
+        match interop_error_to_addr_error(self.magic_set::<QcEntity>(entity, key.clone(), value)) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let name = match &key {
+                    ScriptValue::String(name) => name.to_string(),
+                    other => format!("{other:?}"),
+                };
+                self.drop_removed_write(entity, &name, e)
+            }
+        }
     }
 
     fn dyn_global(&self, def: u16, ty: Type) -> Result<qcvm::Value, AddrError<anyhow::Error>> {
@@ -1119,8 +1088,12 @@ impl BevyBuiltin {
     }
 
     fn call(&self, context: FnCall<'_>) -> Result<qcvm::Value, InteropError> {
-        let erased: &dyn Any = &*context;
-        let Some(script_context) = erased.downcast_ref::<BevyScriptContext>() else {
+        let call_args = context.args();
+        let Some(script_context) = context
+            .into_context()
+            .dyn_as_any_mut()
+            .and_then(|context| context.downcast_ref::<BevyScriptContext>())
+        else {
             return Err(InteropError::external_boxed(
                 "Builtins registered with `bevy_mod_scripting` can only be called by \
                  `bevy_mod_scripting_qcvm`"
@@ -1128,12 +1101,12 @@ impl BevyBuiltin {
             ));
         };
         let sig = &self.signature;
-        let argc = context.num_args();
-        let args = context
-            .arguments(sig)
-            .zip(sig)
+        let argc = call_args.len();
+        let args = sig
+            .iter()
             .enumerate()
-            .map(|(i, (val, ty))| {
+            .map(|(i, ty)| {
+                let val = call_args.value(i, *ty);
                 let val = val.map_err(qc_interop_error)?;
                 // Arguments that weren't passed are the zero of their type, so that builtins
                 // can take optional arguments of any type.
@@ -1167,7 +1140,7 @@ impl BevyBuiltin {
             argc,
             vectors: (0..argc.min(qcvm::MAX_ARGS))
                 .map(|i| {
-                    context
+                    call_args
                         .vector_arg(i)
                         .map(|v| Vec3::from_array(v.to_array()))
                 })
@@ -1243,7 +1216,7 @@ impl WorldSource<'_> {
             Self::Thread => {
                 ReflectReference::new_component_ref::<QcEntity>(entity, thread_context()?.world)
             }
-            Self::Cached(cache) => Ok(cache.component_ref::<QcEntity>(entity)),
+            Self::Cached(cache) => cache.component_ref::<QcEntity>(entity),
         }
     }
 }
@@ -1702,11 +1675,32 @@ impl fmt::Debug for QcVmContext {
     }
 }
 
+/// The [`QcCompileCache`] of the world of the current thread's script context, if it has one.
+fn current_compile_cache() -> Option<QcCompileCache> {
+    thread_context()
+        .ok()?
+        .world
+        .with_world_access(|world| world.get_resource::<QcCompileCache>().cloned())
+        .ok()
+        .flatten()
+}
+
 impl QcVmContext {
     /// Creates a context for `vm`, with globals stored on `worldspawn` and the defs and builtins of
     /// `config`.
-    pub fn new(mut vm: qcvm::QcVm, worldspawn: Entity, config: &QcVmConfig) -> Self {
+    pub fn new(vm: qcvm::QcVm, worldspawn: Entity, config: &QcVmConfig) -> Self {
+        Self::new_cached(vm, worldspawn, config, None)
+    }
+
+    /// [`QcVmContext::new`], reusing code from `cache` (see [`prepare_vm`]).
+    fn new_cached(
+        mut vm: qcvm::QcVm,
+        worldspawn: Entity,
+        config: &QcVmConfig,
+        cache: Option<(&QcCompileCache, u64)>,
+    ) -> Self {
         let caches = VmCaches::new(&mut vm, &*config.defs, config.host_globals);
+        let _ = prepare_vm(&vm, cache);
         Self {
             vm: Arc::new(parking_lot::RwLock::new(vm)),
             reflect_to_value: default_reflect_to_value,
@@ -1739,10 +1733,17 @@ impl QcVmContext {
     /// QuakeC from this VM (e.g. from a builtin) or holds the guard from [`QcVmContext::vm`]:
     /// reloads requested from inside a call have to be deferred until the call returns (e.g. by
     /// sending a message that is handled by a system).
-    pub fn replace_vm(&self, mut vm: qcvm::QcVm) {
+    pub fn replace_vm(&self, vm: qcvm::QcVm) {
+        self.replace_vm_cached(vm, None);
+    }
+
+    /// [`QcVmContext::replace_vm`], reusing code from `cache` (see [`prepare_vm`]).
+    fn replace_vm_cached(&self, mut vm: qcvm::QcVm, cache: Option<(&QcCompileCache, u64)>) {
+        // Prepare the new VM before locking, so that running QuakeC isn't blocked while it compiles.
+        let caches = Arc::new(VmCaches::new(&mut vm, &*self.defs, self.host_global_names));
+        let _ = prepare_vm(&vm, cache);
         let mut current = self.vm.write();
-        *self.caches.write() =
-            Arc::new(VmCaches::new(&mut vm, &*self.defs, self.host_global_names));
+        *self.caches.write() = caches;
         *current = vm;
         self.functions.clear();
     }
@@ -2137,7 +2138,11 @@ impl IntoScriptPluginParams for QcScriptingPlugin {
                 vm_config.options.clone(),
             )
             .map_err(qc_interop_error)?;
-            let mut out = QcVmContext::new(vm, worldspawn, &vm_config);
+            let cache = current_compile_cache();
+            let cache = cache
+                .as_ref()
+                .map(|cache| (cache, QcCompileCache::key(content)));
+            let mut out = QcVmContext::new_cached(vm, worldspawn, &vm_config, cache);
             out.attachment = Some(context_key.clone());
 
             for init in config.context_initialization_callbacks {
@@ -2172,7 +2177,11 @@ impl IntoScriptPluginParams for QcScriptingPlugin {
             .map_err(qc_interop_error)?;
             // Every clone of the context (including the ones held by function values) shares the
             // VM, so they all see the new one.
-            previous_context.replace_vm(vm);
+            let cache = current_compile_cache();
+            let cache = cache
+                .as_ref()
+                .map(|cache| (cache, QcCompileCache::key(content)));
+            previous_context.replace_vm_cached(vm, cache);
 
             // Hosts set up per-VM state from the `progs.dat` (e.g. which functions it defines)
             // in these, which has to be redone for the new `progs.dat`.
@@ -2220,7 +2229,8 @@ impl GetPluginThreadConfig<QcScriptingPlugin> for QcScriptingPlugin {
 
 impl bevy_app::Plugin for QcScriptingPlugin {
     fn build(&self, app: &mut bevy_app::App) {
-        app.register_type::<QcEntity>()
+        app.init_resource::<QcCompileCache>()
+            .register_type::<QcEntity>()
             .register_type::<QcWorldspawn>()
             .register_type::<QcOwnedBy>()
             .register_type::<QcString>();
@@ -2300,6 +2310,80 @@ mod tests {
         ScriptValue::Reference(
             ReflectReference::new_component_ref::<QcEntity>(entity, world).unwrap(),
         )
+    }
+
+    /// Loads [`empty_progs`] with `backend`, or `None` if the backend isn't available.
+    fn empty_vm(backend: qcvm::Backend) -> Option<qcvm::QcVm> {
+        empty_vm_with(qcvm::VmOptions {
+            backend,
+            ..Default::default()
+        })
+    }
+
+    fn empty_vm_with(options: qcvm::VmOptions) -> Option<qcvm::QcVm> {
+        qcvm::QcVm::load_with_options(std::io::Cursor::new(empty_progs()), &EMPTY_DEFS, options)
+            .ok()
+    }
+
+    #[test]
+    fn compile_cache_reuses_code() {
+        let Some(first) = empty_vm(qcvm::Backend::Jit) else {
+            // `qcvm` was built without the JIT.
+            return;
+        };
+        let cache = QcCompileCache::default();
+        let key = QcCompileCache::key(&empty_progs());
+
+        assert!(!prepare_vm(&first, Some((&cache, key))));
+        assert_eq!(cache.len(), 1);
+        let second = empty_vm(qcvm::Backend::Jit).unwrap();
+        assert!(prepare_vm(&second, Some((&cache, key))));
+        assert_eq!(cache.len(), 1);
+
+        // A VM that the code wasn't compiled for compiles its own, which replaces it.
+        let other_options = qcvm::VmOptions {
+            backend: qcvm::Backend::Jit,
+            max_statements: NonZero::new(1234).unwrap(),
+            ..Default::default()
+        };
+        let other = empty_vm_with(other_options.clone()).unwrap();
+        assert!(!prepare_vm(&other, Some((&cache, key))));
+        assert_eq!(cache.len(), 1);
+        let another = empty_vm_with(other_options).unwrap();
+        assert!(prepare_vm(&another, Some((&cache, key))));
+
+        // The interpreter never caches anything.
+        let cache = QcCompileCache::default();
+        let interpreted = empty_vm(qcvm::Backend::Interpreter).unwrap();
+        assert!(!prepare_vm(&interpreted, Some((&cache, key))));
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn compile_cache_evicts_least_recently_used() {
+        let Some(vm) = empty_vm(qcvm::Backend::Jit) else {
+            return;
+        };
+        vm.prepare().unwrap();
+        let code = vm.compiled().unwrap();
+        let keys = QcCompileCache::keys;
+
+        let cache = QcCompileCache::new(2);
+        cache.insert(1, code.clone());
+        cache.insert(2, code.clone());
+        assert!(cache.get(1).is_some());
+        cache.insert(3, code.clone());
+        assert_eq!(keys(&cache), [3, 1]);
+        assert!(cache.get(2).is_none());
+
+        cache.set_capacity(1);
+        assert_eq!(keys(&cache), [3]);
+        cache.clear();
+        assert!(cache.is_empty());
+
+        cache.set_capacity(0);
+        cache.insert(1, code);
+        assert!(cache.is_empty());
     }
 
     #[test]

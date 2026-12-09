@@ -13,3 +13,7 @@ anyhow.workspace = true
 clap.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 qcvm.workspace = true
+
+[features]
+# Enables the `--jit` flag, which runs QuakeC with `qcvm`'s JIT backend.
+jit = ["qcvm/jit"]

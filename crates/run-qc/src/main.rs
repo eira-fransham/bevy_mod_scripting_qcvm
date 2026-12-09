@@ -46,6 +46,11 @@ struct Args {
     #[arg(long)]
     vector: bool,
 
+    /// Run the function with the JIT backend, rather than the interpreter. This requires `run-qc`
+    /// to be built with the `jit` feature.
+    #[arg(long)]
+    jit: bool,
+
     /// The compiled QuakeC bytecode.
     progs: PathBuf,
 
@@ -753,7 +758,14 @@ fn main() -> anyhow::Result<()> {
         .with_context(|| format!("Couldn't read {}", args.progs.display()))?;
     // Defs that don't know about any globals, fields or builtins, and accept any CRC.
     let defs = BuiltinListDefs(&[]);
-    let vm = QcVm::load_with_options(Cursor::new(bytes), &defs, Default::default())
+    let options = qcvm::VmOptions {
+        backend: match args.jit {
+            true => qcvm::Backend::Jit,
+            false => qcvm::Backend::Interpreter,
+        },
+        ..Default::default()
+    };
+    let vm = QcVm::load_with_options(Cursor::new(bytes), &defs, options)
         .with_context(|| format!("Couldn't load {}", args.progs.display()))?;
 
     let mut host = Host::default();
