@@ -2294,6 +2294,41 @@ fn untyped_string_operand() {
     assert_eq!(read_float(&vm, out), 1.);
 }
 
+/// A typed global assigned from an untyped immediate (`keyType = "Key"` with the immediate's def
+/// stripped) holds the raw word, which `global_as` reads with the def's type.
+#[test]
+fn global_as_types_copied_bits() {
+    let mut p = Program::new();
+    let id = p.string_id("Key");
+    let immediate = p.untyped(id.to_le_bytes());
+    let key_type = p.string_with_id("keyType", 0);
+    let typed = p.string_with_id("typed", id);
+    let (vm, result) = run_main(
+        p,
+        vec![
+            stmt(O::StoreS, immediate, key_type, 0),
+            stmt(O::Done, 0, 0, 0),
+        ],
+        &mut TestContext::default(),
+    );
+    result.unwrap();
+
+    let Value::String(s) = vm.global_as(key_type, VmScalarType::String).unwrap() else {
+        panic!("not a string");
+    };
+    assert_eq!(&*s.to_string_lossy().unwrap(), "Key");
+    // Without a type, it falls back to a float.
+    assert_eq!(
+        vm.global(key_type).unwrap(),
+        Value::Float(f32::from_bits(id as u32))
+    );
+    // Values that already have a type keep it.
+    assert!(matches!(
+        vm.global_as(typed, VmScalarType::Float).unwrap(),
+        Value::String(_)
+    ));
+}
+
 /// Untyped arguments are copied into the parameter slots as-is, and take the type of the builtin's
 /// parameter. Without a type, they fall back to a float.
 #[test]

@@ -1641,6 +1641,20 @@ impl QcVm {
         self.scalar_to_value(scalar)
     }
 
+    /// The value of a global stored in the VM, as type `ty`.
+    ///
+    /// Unlike [`QcVm::global`], this reads an untyped word as `ty` rather than as a float. A global
+    /// holds one if it was copied from a global without a typed def, e.g. an immediate whose def
+    /// an optimizing compiler stripped (`keyType = "Key"` is a `STORE_S` from one). Values that
+    /// already have a type are returned as they are.
+    pub fn global_as(&self, addr: u16, ty: VmScalarType) -> anyhow::Result<Value> {
+        let scalar = match self.global_scalar(addr.into())? {
+            VmScalar::Bits(bits) => VmScalar::bits_as(ty, bits)?,
+            scalar => scalar,
+        };
+        self.scalar_to_value(scalar)
+    }
+
     /// The value of a vector global stored in the VM (see [`QcVm::global`]).
     pub fn global_vector(&self, addr: u16) -> anyhow::Result<Vec3> {
         let addr = usize::from(addr);
